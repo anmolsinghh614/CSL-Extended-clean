@@ -23,6 +23,7 @@ import random
 import sys
 import json
 import argparse
+import math
 from pathlib import Path
 
 # Windows defaults stdout to cp1252 when it is redirected to a file, which cannot encode the
@@ -39,7 +40,17 @@ import matplotlib.pyplot as plt
 from pipeline_config import get_default_config, merge_config
 from dataloaders import (get_lt_loaders, get_default_image_size, get_normalization,
                          get_num_classes, uses_imbalance_ratio)
-from models import ResNet32, ResNet34, ResNet50
+from models import ResNet32, ResNet34, ResNet50, ResNet56, ResNet101, ResNet110, ResNeXt50
+
+# Fix 8: deeper backbones. CIFAR ResNet-56/110 are the deeper members of the ResNet-32 family
+# (64-dim features); ResNet-101 and ResNeXt-50 are ImageNet-style (2048-dim). All take
+# image_size and swap in a CIFAR stem for small inputs.
+ARCHITECTURES = {
+    'ResNet32': ResNet32, 'ResNet56': ResNet56, 'ResNet110': ResNet110,
+    'ResNet34': ResNet34, 'ResNet50': ResNet50, 'ResNet101': ResNet101,
+    'ResNeXt50': ResNeXt50,
+}
+ARCHITECTURE_CHOICES = list(ARCHITECTURES)
 from utils import CSLLossFunc, LDALLossFunc
 from utils.memory_manager import MemoryManager
 from utils.visual_exemplar_prompt_generator import VisualExemplarPromptGenerator
@@ -85,6 +96,11 @@ class MemoryConditionedOrchestrator:
         # Every evaluation (initial training and synthetic fine-tuning alike) appends one
         # entry to each series, so the final report reflects the whole run rather than only
         # the initial training phase.
+        #
+        # The unprefixed series are VALIDATION accuracies: every model-selection decision
+        # (best checkpoint, early stopping, restore, which classes to target next round) reads
+        # them. The `test_` series hold test accuracy of the same models, recorded for
+        # reporting only — nothing in the pipeline may branch on them.
         self.metrics = {
             'epoch_losses': [],
             'epoch_accuracies': [],
@@ -94,6 +110,11 @@ class MemoryConditionedOrchestrator:
             'tail_group_accuracies': [],
             'medium_group_accuracies': [],
             'head_group_accuracies': [],
+            'test_epoch_accuracies': [],
+            'test_class_accuracies': defaultdict(list),
+            'test_tail_group_accuracies': [],
+            'test_medium_group_accuracies': [],
+            'test_head_group_accuracies': [],
             'stage_boundaries': [],
             'generation_rounds': [],
             'round_summaries': [],
@@ -184,10 +205,11 @@ class MemoryConditionedOrchestrator:
             'num_workers': dataset_config['num_workers'],
             'image_size': dataset_config['image_size'],
         }
+        loader_args['seed'] = dataset_config['subset_seed']
         if uses_imbalance_ratio(dataset_name):
             loader_args['imbalance_ratio'] = dataset_config['imbalance_ratio']
             loader_args['data_dir'] = dataset_config['data_dir']
-            loader_args['seed'] = dataset_config['subset_seed']
+            loader_args['val_per_class'] = dataset_config.get('val_per_class')
         else:
             loader_args['imbalance_ratio'] = None
             loader_args['data_root'] = dataset_config.get('data_root')
@@ -196,6 +218,8 @@ class MemoryConditionedOrchestrator:
         
         self.train_loader = bundle['train_loader']
         self.train_eval_loader = bundle['train_eval_loader']
+        # val drives every model-selection decision; test is evaluated for reporting only.
+        self.val_loader = bundle['val_loader']
         self.test_loader = bundle['test_loader']
         self.class_names = bundle['class_names']
         
@@ -227,6 +251,8 @@ class MemoryConditionedOrchestrator:
         print(f"\n✓ Dataset created successfully")
         print(f"  Total samples: {sum(samples_per_class)}")
         print(f"  Input resolution: {bundle['image_size']}x{bundle['image_size']}")
+        print(f"  Validation (selection): {len(self.val_loader.dataset)} images  |  "
+              f"Test (reporting only): {len(self.test_loader.dataset)} images")
         print(f"  Imbalance ratio: {max(samples_per_class) / max(1, min(samples_per_class)):.1f}"
               f" ({max(samples_per_class)} to {min(samples_per_class)} per class)")
         
@@ -290,7 +316,7 @@ class MemoryConditionedOrchestrator:
         image_size = self.config['dataset']['image_size']
         num_classes = self.config['model']['num_classes']
         
-        architectures = {'ResNet32': ResNet32, 'ResNet34': ResNet34, 'ResNet50': ResNet50}
+        architectures = ARCHITECTURES
         name = self.config['model']['architecture']
         if name not in architectures:
             raise ValueError(
@@ -319,6 +345,18 @@ class MemoryConditionedOrchestrator:
             tail_refresh_interval=self.config['memory_bank']['tail_refresh_interval']
         )
         
+        # Load CLIP/BLIP now rather than in round 1 (see _preflight_generation_models).
+        if getattr(self, '_preflight_generation', False):
+            print("Preflight: loading CLIP/BLIP before training starts...")
+            rng_state = self._capture_rng_state()
+            generator = self._ensure_prompt_generator()
+            self._restore_rng_state(rng_state)
+            if (self.config['generation']['use_blip'] and not generator.captioning_available) or \
+               (self.config['generation']['use_clip'] and not generator.ranking_available):
+                print("  WARNING: BLIP and/or CLIP could not be loaded; prompts will fall back to "
+                      "class-name templates. Install CLIP/transformers and check network access "
+                      "if that is not intended.")
+
         # Initialize loss criterion (LDAL or CSL depending on config)
         self.criterion = self._build_criterion(self.samples_per_class)
         
@@ -355,6 +393,8 @@ class MemoryConditionedOrchestrator:
         
         # Training loop
         best_acc = 0.0
+        best_epoch = -1
+        best_state = None
         self.metrics['stage_boundaries'].append({
             'index': len(self.metrics['epoch_accuracies']),
             'label': 'initial training'
@@ -366,15 +406,21 @@ class MemoryConditionedOrchestrator:
             # Train
             train_loss, train_acc = self._train_epoch(epoch)
             
-            # Validate
-            val_loss, val_acc, class_accuracies = self._evaluate(epoch, verbose=True)
-            
+            # Validate (selection only). Fix 2: test is not evaluated per epoch, only once on
+            # the model this stage returns, below.
+            val_loss, val_acc, class_accuracies = self._evaluate(epoch, verbose=True, split='val')
+
             # Track metrics
             self._record_evaluation(train_loss, val_acc, class_accuracies)
             
-            # Save checkpoint
+            # Save checkpoint (chosen on validation accuracy) and keep it in memory, so the
+            # model handed to the synthetic rounds (and reported by --baseline-only) is the
+            # val-best epoch rather than whatever the last epoch produced.
             if val_acc > best_acc:
                 best_acc = val_acc
+                best_epoch = epoch
+                best_state = {k: v.detach().cpu().clone()
+                              for k, v in self.model.state_dict().items()}
                 self._save_checkpoint(epoch, val_acc)
             
             # Save memory bank
@@ -385,15 +431,27 @@ class MemoryConditionedOrchestrator:
         
         print(f"\n✓ Memory bank training completed")
         print(f"  Best validation accuracy: {best_acc:.2f}%")
-        
-        # Freeze the pre-synthesis result so later rounds are measured against it
-        self.baseline_snapshot = {
-            'overall': self.metrics['epoch_accuracies'][-1] if self.metrics['epoch_accuracies'] else 0.0,
-            'tail': self.metrics['tail_group_accuracies'][-1] if self.metrics['tail_group_accuracies'] else 0.0,
-            'medium': self.metrics['medium_group_accuracies'][-1] if self.metrics.get('medium_group_accuracies') else 0.0,
-            'head': self.metrics['head_group_accuracies'][-1] if self.metrics['head_group_accuracies'] else 0.0,
-            'per_class': {cls: accs[-1] for cls, accs in self.metrics['class_accuracies'].items() if accs}
-        }
+
+        # Base-model handoff: restore the val-best epoch. Both the full pipeline and
+        # --baseline-only go through here, so both report and build on the same model.
+        # (training.restore_best_base: False keeps the last epoch, the old behaviour.)
+        if self.config['training'].get('restore_best_base', True) and best_state is not None:
+            self.model.load_state_dict(best_state)
+            _, restored_acc, restored_class_acc = self._evaluate(split='val')
+            self._replace_last_evaluation(restored_acc, restored_class_acc)
+            print(f"  Restored val-best base model from epoch {best_epoch + 1} "
+                  f"(val {restored_acc:.2f}%)")
+        self.base_selected_epoch = best_epoch if self.config['training'].get(
+            'restore_best_base', True) else epochs - 1
+
+        # Fix 2: test once, on the model this stage returns (the val-best epoch), for the report.
+        self._record_stage_test('base training')
+
+        # Freeze the pre-synthesis result so later rounds are measured against it. The top
+        # level is validation (what decisions compare against); 'test' is the same model on the
+        # test set, kept for the report.
+        self.baseline_snapshot = self._snapshot_from_metrics(prefix='')
+        self.baseline_snapshot['test'] = self._snapshot_from_metrics(prefix='test_')
         
         # Perform tail class analysis
         tail_analysis = self.memory_manager.memory_bank.get_tail_classes()
@@ -438,13 +496,43 @@ class MemoryConditionedOrchestrator:
         
         return train_loss/total, 100.*correct/total
     
-    def _evaluate(self, epoch=0, verbose=False):
+    def _eval_loader(self, split):
+        """The loader for a split. Never falls back from val to test."""
+        if split == 'val':
+            loader = getattr(self, 'val_loader', None)
+            if loader is None:
+                # Never fall back to the test set: that would silently reintroduce leakage.
+                raise RuntimeError("No validation loader; step 1 must set self.val_loader")
+            return loader
+        if split == 'test':
+            return self.test_loader
+        raise ValueError(f"split must be 'val' or 'test', got {split!r}")
+    
+    def _log_prior_tensor(self):
+        """log of the REAL training class prior, for logit adjustment."""
+        if getattr(self, '_log_prior', None) is None or self._log_prior.device != self.device:
+            counts = torch.tensor(self.samples_per_class, dtype=torch.float32, device=self.device)
+            self._log_prior = torch.log(counts / counts.sum() + 1e-12)
+        return self._log_prior
+    
+    def _evaluate(self, epoch=0, verbose=False, split='val', tau=None, return_preds=False):
         """
-        Evaluate on the balanced test set in a single pass.
+        Evaluate on the validation split (default) or the test split in a single pass.
         
         Returns overall accuracy and per-class accuracies together, since the tail metric is
         derived from the same predictions and does not warrant a second pass over the data.
+        
+        `split='val'` is for every model-selection decision. `split='test'` is for reporting
+        only: no checkpoint choice, early stop or class targeting may depend on its result,
+        otherwise the reported number is tuned on the test set.
         """
+        loader = self._eval_loader(split)
+        # `tau` overrides the configured logit-adjustment strength (used by the val-tuned
+        # logit-adjustment search); None means the configured value.
+        if tau is None:
+            tau = float(self.config['training'].get('logit_adjustment_tau', 0.0))
+        all_preds = []
+        
         self.model.eval()
         val_loss = 0.0
         correct = 0
@@ -454,20 +542,15 @@ class MemoryConditionedOrchestrator:
         class_total = torch.zeros(num_classes)
         
         with torch.no_grad():
-            for inputs, labels in tqdm(self.test_loader, desc="Validation", leave=False):
+            for inputs, labels in tqdm(loader, desc=f"Eval [{split}]", leave=False):
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
                 outputs = self.model(inputs)
                 # Plain cross-entropy: the CSL criterion carries per-epoch prediction
                 # counters used to steer tail weighting, and feeding test predictions into
                 # them would corrupt a training signal with validation data.
                 # Optional Logit Adjustment: post-hoc prior compensation
-                tau = float(self.config['training'].get('logit_adjustment_tau', 0.0))
                 if tau > 0:
-                    if not hasattr(self, '_log_prior') or self._log_prior is None or self._log_prior.device != self.device:
-                        counts = torch.tensor(self.samples_per_class, dtype=torch.float32, device=self.device)
-                        prior = counts / counts.sum()
-                        self._log_prior = torch.log(prior + 1e-12)
-                    outputs = outputs - tau * self._log_prior
+                    outputs = outputs - tau * self._log_prior_tensor()
 
                 loss = F.cross_entropy(outputs, labels)
                 
@@ -480,6 +563,8 @@ class MemoryConditionedOrchestrator:
                 hits = predicted.eq(labels).cpu().float()
                 class_total += torch.bincount(labels_cpu, minlength=num_classes).float()
                 class_correct += torch.bincount(labels_cpu, weights=hits, minlength=num_classes)
+                if return_preds:
+                    all_preds.append(torch.stack([predicted.cpu(), labels_cpu]))
         
         val_acc = 100. * correct / total
         class_accuracies = {
@@ -488,7 +573,7 @@ class MemoryConditionedOrchestrator:
         }
         
         if verbose:
-            print(f"\n  Overall Accuracy: {val_acc:.2f}%")
+            print(f"\n  [{split}] Overall Accuracy: {val_acc:.2f}%")
             print(f"  Tail group: {self._group_accuracy(class_accuracies, self.tail_classes):.2f}%"
                   f"  |  Head group: {self._group_accuracy(class_accuracies, self.head_classes):.2f}%")
             print("  Class-wise Accuracy:")
@@ -497,7 +582,39 @@ class MemoryConditionedOrchestrator:
                 class_type = "TAIL" if cls_idx in self.tail_classes else "HEAD" if cls_idx in self.head_classes else "MED"
                 print(f"    {self.class_names[cls_idx]:10s} [{class_type}]: {acc:.2f}%")
         
+        if return_preds:
+            # [2, N]: row 0 predictions, row 1 labels, in (unshuffled) loader order
+            return val_loss/total, val_acc, class_accuracies, torch.cat(all_preds, dim=1)
         return val_loss/total, val_acc, class_accuracies
+    
+    def _evaluate_tau_grid(self, split, taus):
+        """
+        Accuracy for every logit-adjustment tau in one pass over a split (Fix 7).
+
+        Returns {tau: (overall_acc, class_accuracies)}. Computed batch by batch so the full
+        logit matrix (24k x 8142 on iNaturalist) never has to be held in memory.
+        """
+        loader = self._eval_loader(split)
+        num_classes = self.config['model']['num_classes']
+        log_prior = self._log_prior_tensor()
+        class_total = torch.zeros(num_classes)
+        class_correct = {t: torch.zeros(num_classes) for t in taus}
+        self.model.eval()
+        with torch.no_grad():
+            for inputs, labels in tqdm(loader, desc=f"LA grid [{split}]", leave=False):
+                outputs = self.model(inputs.to(self.device))
+                labels_cpu = labels.cpu()
+                class_total += torch.bincount(labels_cpu, minlength=num_classes).float()
+                for t in taus:
+                    hits = (outputs - t * log_prior).argmax(1).cpu().eq(labels_cpu).float()
+                    class_correct[t] += torch.bincount(labels_cpu, weights=hits, minlength=num_classes)
+        total = class_total.sum().item()
+        results = {}
+        for t in taus:
+            class_acc = {c: (100. * class_correct[t][c] / class_total[c]).item()
+                         for c in range(num_classes) if class_total[c] > 0}
+            results[t] = (100. * class_correct[t].sum().item() / total, class_acc)
+        return results
     
     @staticmethod
     def _group_accuracy(class_accuracies, class_ids):
@@ -505,8 +622,71 @@ class MemoryConditionedOrchestrator:
         values = [class_accuracies.get(cls, 0.0) for cls in class_ids]
         return float(np.mean(values)) if values else 0.0
     
-    def _record_evaluation(self, train_loss, val_acc, class_accuracies):
-        """Append one evaluation point to every metric series."""
+    def _snapshot_from_metrics(self, prefix=''):
+        """Latest overall/group/per-class accuracy from the val ('') or test ('test_') series."""
+        m = self.metrics
+        last = lambda key: m[prefix + key][-1] if m.get(prefix + key) else 0.0
+        return {
+            'overall': last('epoch_accuracies'),
+            'tail': last('tail_group_accuracies'),
+            'medium': last('medium_group_accuracies'),
+            'head': last('head_group_accuracies'),
+            'per_class': {cls: accs[-1] for cls, accs in m[prefix + 'class_accuracies'].items()
+                          if accs},
+        }
+    
+    def _evaluate_groups(self, split):
+        """Evaluate one split and return (overall, class_accs, tail, medium, head)."""
+        _, acc, class_acc = self._evaluate(split=split)
+        return (acc, class_acc,
+                self._group_accuracy(class_acc, self.tail_classes),
+                self._group_accuracy(class_acc, self.medium_classes),
+                self._group_accuracy(class_acc, self.head_classes))
+    
+    def _record_test(self, test_acc, test_class_accuracies, replace=False):
+        """Append (or overwrite the last) test-set point. Reporting only."""
+        m = self.metrics
+        values = {
+            'test_epoch_accuracies': test_acc,
+            'test_tail_group_accuracies': self._group_accuracy(test_class_accuracies, self.tail_classes),
+            'test_medium_group_accuracies': self._group_accuracy(test_class_accuracies, self.medium_classes),
+            'test_head_group_accuracies': self._group_accuracy(test_class_accuracies, self.head_classes),
+        }
+        for key, value in values.items():
+            if replace and m[key]:
+                m[key][-1] = value
+            else:
+                m[key].append(value)
+        for cls_idx in range(self.config['model']['num_classes']):
+            value = test_class_accuracies.get(cls_idx, 0.0)
+            series = m['test_class_accuracies'][cls_idx]
+            if replace and series:
+                series[-1] = value
+            else:
+                series.append(value)
+    
+    def _record_stage_test(self, label):
+        """
+        Evaluate test once at the end of a stage (Fix 2) and record it for the report.
+
+        The point is tied to the index of the current last validation point so plots can
+        place it; nothing in the pipeline reads it back for a decision.
+        """
+        _, test_acc, test_class_acc = self._evaluate(split='test')
+        self._record_test(test_acc, test_class_acc)
+        self.metrics.setdefault('test_points', []).append({
+            'index': len(self.metrics['epoch_accuracies']) - 1,
+            'label': label,
+            'overall': test_acc,
+        })
+        print(f"  Test at end of {label} (report only): {test_acc:.2f}%")
+        return test_acc, test_class_acc
+
+    def _record_evaluation(self, train_loss, val_acc, class_accuracies,
+                           test_acc=None, test_class_accuracies=None):
+        """Append one evaluation point to every metric series (val, and test if given)."""
+        if test_acc is not None:
+            self._record_test(test_acc, test_class_accuracies or {})
         self.metrics['epoch_losses'].append(train_loss)
         self.metrics['epoch_accuracies'].append(val_acc)
         
@@ -521,10 +701,13 @@ class MemoryConditionedOrchestrator:
         
         self.metrics['tail_group_accuracies'].append(
             self._group_accuracy(class_accuracies, self.tail_classes))
+        self.metrics['medium_group_accuracies'].append(
+            self._group_accuracy(class_accuracies, self.medium_classes))
         self.metrics['head_group_accuracies'].append(
             self._group_accuracy(class_accuracies, self.head_classes))
     
-    def _replace_last_evaluation(self, val_acc, class_accuracies):
+    def _replace_last_evaluation(self, val_acc, class_accuracies,
+                                 test_acc=None, test_class_accuracies=None):
         """
         Overwrite the most recent evaluation point, keeping the recorded training loss.
         
@@ -534,6 +717,8 @@ class MemoryConditionedOrchestrator:
         if not self.metrics['epoch_accuracies']:
             return
         
+        if test_acc is not None:
+            self._record_test(test_acc, test_class_accuracies or {}, replace=True)
         self.metrics['epoch_accuracies'][-1] = val_acc
         
         for cls_idx in range(self.config['model']['num_classes']):
@@ -547,9 +732,80 @@ class MemoryConditionedOrchestrator:
         
         self.metrics['tail_group_accuracies'][-1] = \
             self._group_accuracy(class_accuracies, self.tail_classes)
+        if self.metrics['medium_group_accuracies']:
+            self.metrics['medium_group_accuracies'][-1] = \
+                self._group_accuracy(class_accuracies, self.medium_classes)
         self.metrics['head_group_accuracies'][-1] = \
             self._group_accuracy(class_accuracies, self.head_classes)
     
+    def _ensure_prompt_generator(self):
+        """
+        Load the Option 3 prompt generator (CLIP + BLIP) once and reuse it across rounds; each
+        model is several hundred megabytes and reloading per round is pure overhead.
+        """
+        if getattr(self, 'prompt_generator', None) is not None:
+            return self.prompt_generator
+        # Exemplars arrive normalized with the dataset's statistics; the generator needs
+        # them to undo that before BLIP and CLIP see the images.
+        pixel_mean, pixel_std = get_normalization(self.config['dataset']['name'])
+        self.prompt_generator = VisualExemplarPromptGenerator(
+            memory_manager=self.memory_manager,
+            device=str(self.device),
+            pixel_mean=pixel_mean,
+            pixel_std=pixel_std,
+            use_blip=self.config['generation']['use_blip'],
+            use_clip=self.config['generation']['use_clip'],
+            cache_dir=os.path.join(self.config['paths']['logs_dir'], 'clip_cache')
+        )
+        return self.prompt_generator
+
+    def _ensure_image_generator(self):
+        """Load Stable Diffusion once and reuse it across rounds."""
+        if getattr(self, 'image_generator', None) is None:
+            self.image_generator = Option3ImageGenerator(
+                model_type="stable_diffusion",
+                device=str(self.device),
+                output_dir=self.config['paths']['images_dir'],
+                low_vram=self.config['generation'].get('sd_low_vram')
+            )
+        return self.image_generator
+
+    @staticmethod
+    def _capture_rng_state():
+        """Snapshot every global generator the run draws from."""
+        return {
+            'python': random.getstate(),
+            'numpy': np.random.get_state(),
+            'torch': torch.get_rng_state(),
+            'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
+
+    @staticmethod
+    def _restore_rng_state(state):
+        random.setstate(state['python'])
+        np.random.set_state(state['numpy'])
+        torch.set_rng_state(state['torch'])
+        if state['cuda'] is not None:
+            torch.cuda.set_rng_state_all(state['cuda'])
+
+    def _preflight_generation_models(self):
+        """
+        Load Stable Diffusion before the (hours-long) base training starts.
+
+        Without this, a missing download, no network access or an out-of-memory card is only
+        discovered in round 1, after the whole base training has run, and there is no resume.
+        CLIP and BLIP are loaded right after the memory manager exists (see step 2); they fall
+        back to class-name prompts instead of failing, which is reported there.
+        """
+        self._preflight_generation = True
+        if self.config['generation']['use_stable_diffusion']:
+            print("\nPreflight: loading Stable Diffusion before training starts...")
+            # Loading models can consume the global RNG; restoring it keeps the base model of
+            # a full run identical to the one a --baseline-only run with the same seed trains.
+            rng_state = self._capture_rng_state()
+            self._ensure_image_generator()
+            self._restore_rng_state(rng_state)
+
     def step3_generate_prompts(self, target_classes=None):
         """Step 3: Generate prompts using Option 3 (BLIP+CLIP)."""
         print("\n" + "="*80)
@@ -561,22 +817,8 @@ class MemoryConditionedOrchestrator:
             if self.config['generation'].get('generate_medium_classes', False):
                 target_classes = sorted(list(set(self.tail_classes + getattr(self, 'medium_classes', []))))
             
-        # Initialize Option 3 generator once and reuse it across rounds; CLIP and BLIP are
-        # several hundred megabytes each and reloading them per round is pure overhead.
-        if getattr(self, 'prompt_generator', None) is None:
-            # Exemplars arrive normalized with the dataset's statistics; the generator needs
-            # them to undo that before BLIP and CLIP see the images.
-            pixel_mean, pixel_std = get_normalization(self.config['dataset']['name'])
-            self.prompt_generator = VisualExemplarPromptGenerator(
-                memory_manager=self.memory_manager,
-                device=str(self.device),
-                pixel_mean=pixel_mean,
-                pixel_std=pixel_std,
-                use_blip=self.config['generation']['use_blip'],
-                use_clip=self.config['generation']['use_clip'],
-                cache_dir=os.path.join(self.config['paths']['logs_dir'], 'clip_cache')
-            )
-        
+        self._ensure_prompt_generator()
+
         num_exemplars = self.config['generation']['num_exemplars_per_tail_class']
         exemplars = self._select_tail_exemplar_images(target_classes=target_classes, num_exemplars=num_exemplars)
         
@@ -697,15 +939,8 @@ class MemoryConditionedOrchestrator:
             self.current_images = {}
             return {}
         
-        # Initialize image generator once and reuse across rounds
-        if getattr(self, 'image_generator', None) is None:
-            self.image_generator = Option3ImageGenerator(
-                model_type="stable_diffusion",
-                device=str(self.device),
-                output_dir=self.config['paths']['images_dir'],
-                low_vram=self.config['generation'].get('sd_low_vram')
-            )
-        
+        self._ensure_image_generator()
+
         round_idx = len(self.metrics['generation_rounds'])
         images_per_prompt = self.config['generation']['images_per_prompt']
         generated_images = {}
@@ -767,7 +1002,8 @@ class MemoryConditionedOrchestrator:
         # Extract features from generated images
         if images:
             print("\nExtracting features from synthetic images...")
-            min_confidence = self.config['generation']['min_image_feature_confidence']
+            quantile = float(self.config['generation'].get('min_image_feature_quantile', 0.05))
+            min_keep_fraction = float(self.config['generation'].get('min_image_keep_fraction', 0.25))
             
             for cls_idx, class_images in images.items():
                 cls_idx = int(cls_idx) if isinstance(cls_idx, str) else cls_idx
@@ -781,17 +1017,18 @@ class MemoryConditionedOrchestrator:
                 # some land far from the real class distribution. Training on those hurts the
                 # class they are supposed to help, so they are filtered the same way DDPM
                 # samples are.
-                kept, mean_conf = self._filter_by_prototype_confidence(
-                    class_features, self.real_features.get(cls_idx), min_confidence)
+                kept, mean_cos, threshold = self._filter_by_prototype_confidence(
+                    class_features, self.real_features.get(cls_idx), quantile,
+                    min_keep_fraction=min_keep_fraction, label=f"Class {cls_idx} images")
                 
                 if kept.shape[0] == 0:
                     print(f"  Class {cls_idx}: all {class_features.shape[0]} image features "
-                          f"below confidence {min_confidence:.2f}, skipping")
+                          f"below the real-feature q{quantile:.2f} cosine {threshold:.3f}, skipping")
                     continue
                 
                 synthetic_features[cls_idx] = kept
                 print(f"  Class {cls_idx}: kept {kept.shape[0]}/{class_features.shape[0]} "
-                      f"image features (mean confidence {mean_conf:.3f})")
+                      f"image features (cos >= {threshold:.3f}; mean cos {mean_cos:.3f})")
         
         # Train DDPM for additional feature generation
         if self.config['ddpm']['enabled']:
@@ -872,29 +1109,62 @@ class MemoryConditionedOrchestrator:
         return torch.cat(collected)
     
     @staticmethod
-    def _filter_by_prototype_confidence(features, reference_features, min_confidence):
+    def _real_cosine_threshold(reference_features, quantile):
         """
-        Drop features that sit far from a class's real feature distribution.
+        Fix 4: class-relative acceptance threshold.
+
+        Backbone features are post-ReLU (non-negative), so the cosine to the class prototype
+        is always >= 0 and the old "confidence" (cos+1)/2 is always >= 0.5: an absolute
+        threshold of 0.55 kept virtually everything. Instead, measure how far the class's own
+        REAL training features sit from their prototype and accept a synthetic sample if it is
+        at least as close as the q-th quantile of those real cosines.
+
+        Returns (prototype [1, d], threshold) or (None, None) when there is no reference.
+        """
+        if reference_features is None or len(reference_features) == 0:
+            return None, None
+        reference = reference_features.float()
+        prototype = reference.mean(dim=0, keepdim=True)
+        real_cos = F.cosine_similarity(reference, prototype, dim=1)
+        threshold = torch.quantile(real_cos, float(quantile)).item() if quantile > 0 else -1.0
+        return prototype, threshold
+    
+    @classmethod
+    def _filter_by_prototype_confidence(cls, features, reference_features, quantile,
+                                        min_keep_fraction=0.0, label=''):
+        """
+        Drop features that sit farther from the class prototype than most REAL features do.
         
         Args:
             features: Candidate synthetic features [n, feature_dim]
             reference_features: Real features for the same class, or None to skip filtering
-            min_confidence: Rescaled cosine similarity below which a sample is discarded
+            quantile: Keep samples whose cosine to the prototype is >= this quantile of the
+                real features' cosines (0 disables filtering)
         
         Returns:
-            (kept_features, mean_confidence_of_kept)
+            (kept_features, mean_cosine_of_kept, threshold)
         """
-        if reference_features is None or len(reference_features) == 0 or min_confidence <= 0:
-            return features, float('nan')
+        prototype, threshold = cls._real_cosine_threshold(reference_features, quantile)
+        if prototype is None or quantile <= 0:
+            return features, float('nan'), float('nan')
         
-        prototype = reference_features.mean(dim=0, keepdim=True)
-        confidences = (F.cosine_similarity(features, prototype, dim=1) + 1) / 2
-        keep = confidences >= min_confidence
+        cosines = F.cosine_similarity(features.float(), prototype, dim=1)
+        keep = cosines >= threshold
+        
+        # Floor: if the quantile keeps fewer than min_keep_fraction of the generated set,
+        # keep the top-ranked samples by cosine up to that fraction instead. Without it the
+        # classes whose real features are tightest (often the tail) lose almost everything.
+        floor = int(math.ceil(min_keep_fraction * len(features)))
+        if int(keep.sum()) < floor:
+            print(f"  {label}: quantile kept {int(keep.sum())}/{len(features)}, below the "
+                  f"{min_keep_fraction:.0%} floor; keeping the top {floor} by cosine")
+            keep = torch.zeros_like(keep)
+            keep[torch.argsort(cosines, descending=True)[:floor]] = True
         
         if not bool(keep.any()):
-            return features[:0], float('nan')
+            return features[:0], float('nan'), threshold
         
-        return features[keep], confidences[keep].mean().item()
+        return features[keep], cosines[keep].mean().item(), threshold
     
     def _synthetic_budget(self, cls_idx):
         """
@@ -1010,7 +1280,8 @@ class MemoryConditionedOrchestrator:
         print(f"  Generating DDPM features for {len(target_classes)} target classes...")
         ddpm_features = {}
         oversample = max(1.0, float(ddpm_config['oversample_factor']))
-        min_confidence = float(ddpm_config['min_confidence'])
+        quantile = float(ddpm_config.get('min_confidence_quantile', 0.05))
+        min_keep_fraction = float(ddpm_config.get('min_keep_fraction', 0.25))
         
         ddpm_model.eval()
         for cls_idx in target_classes:
@@ -1033,20 +1304,36 @@ class MemoryConditionedOrchestrator:
                 batch_size=ddpm_config['sampling_batch_size']
             )
             
-            # Keep the most prototype-consistent samples
-            order = torch.argsort(confidences, descending=True)
+            # Keep the most prototype-consistent samples (oversample, then top-k)...
+            cosines = F.cosine_similarity(
+                generated.float(), prototypes[cls_idx].to(generated.device).float().unsqueeze(0), dim=1)
+            order = torch.argsort(cosines, descending=True)
             keep = order[:keep_per_class]
-            if min_confidence > 0:
-                keep = keep[confidences[keep] >= min_confidence]
+            # ...and of those, only the ones at least as close to the prototype as the q-th
+            # quantile of the class's REAL features (Fix 4; see _real_cosine_threshold).
+            _, threshold = self._real_cosine_threshold(real_features[cls_idx], quantile)
+            if quantile > 0 and threshold is not None:
+                passed = keep[cosines[keep] >= threshold]
+                # Floor: keep at least min_keep_fraction of the class budget, taking the
+                # top-ranked samples by cosine, when the quantile alone would keep fewer.
+                floor = int(math.ceil(min_keep_fraction * keep_per_class))
+                if len(passed) < floor:
+                    print(f"    Class {cls_idx}: quantile kept {len(passed)}/{keep_per_class}, "
+                          f"below the {min_keep_fraction:.0%} floor; keeping the top {floor} "
+                          f"by cosine")
+                    passed = keep[:floor]
+                keep = passed
             
             if len(keep) == 0:
-                print(f"    Class {cls_idx}: all samples below confidence {min_confidence:.2f}, skipping")
+                print(f"    Class {cls_idx}: all {num_to_generate} samples below the real-feature "
+                      f"q{quantile:.2f} cosine {threshold:.3f} (generated: median "
+                      f"{cosines.median().item():.3f}, max {cosines.max().item():.3f}), skipping")
                 continue
             
             ddpm_features[cls_idx] = generated[keep].detach().cpu()
             print(f"    Class {cls_idx}: kept {len(keep)}/{num_to_generate} features "
                   f"for {self.samples_per_class[cls_idx]} real samples "
-                  f"(mean confidence {confidences[keep].mean().item():.3f})")
+                  f"(cos >= {threshold:.3f}; mean cos {cosines[keep].mean().item():.3f})")
             self.metrics['synthetic_samples_generated'][cls_idx] += int(len(keep))
         
         # Save DDPM model
@@ -1068,274 +1355,583 @@ class MemoryConditionedOrchestrator:
         
         return ddpm_features
     
+    @staticmethod
+    def _head_flip_stats(reference_head_correct, preds_labels):
+        """
+        (rate, count) of reference-correct head val samples the current model gets wrong:
+        the professor's y_i - y'_i = 0 metric for head classes, as a fraction and a count.
+
+        reference_head_correct: bool [N], True where the reference model (the model the phase
+            started from) was correct on a head-class val sample.
+        preds_labels: [2, N] predictions (row 0) and labels (row 1) of the current model.
+        """
+        denom = int(reference_head_correct.sum())
+        if denom == 0:
+            return 0.0, 0
+        wrong = preds_labels[0].ne(preds_labels[1])
+        count = int((wrong & reference_head_correct).sum())
+        return count / denom, count
+
+    @staticmethod
+    def _gate_decision(val_acc, tail_acc, head_acc, flip_rate,
+                       best_val_acc, ref_tail_acc, ref_head_acc, max_flip):
+        """
+        Acceptance gate for a synthetic-stage epoch, on validation numbers only.
+
+        Accept iff val overall > best so far AND tail >= reference tail AND head >= reference
+        head AND head flip rate <= max_flip. The flip limit alone is too blunt on small val
+        sets (CIFAR-10 has ~114 reference-correct head val samples, so 1% allows ~1 flip);
+        the head-accuracy check is what guarantees the head as a whole is not worse.
+
+        Returns (accepted, reason).
+        """
+        if tail_acc < ref_tail_acc:
+            return False, "tail below reference"
+        if head_acc < ref_head_acc:
+            return False, "head accuracy below reference"
+        if flip_rate > max_flip:
+            return False, "head flip rate too high"
+        if not val_acc > best_val_acc:
+            return False, "val overall did not improve"
+        return True, "accepted"
+
     def step6_train_with_synthetic(self, synthetic_features, epochs=5):
-        """Step 6: Train model with real data + synthetic features."""
+        """
+        Step 6: the professor's two-phase order, once per round.
+
+          Phase A, generation fit: retrain the classifier on real + synthetic features
+            (balanced softmax + anchors on the round's starting model), gated against that
+            starting model. Its accepted model is M1.
+          Phase B, CSL refinement (training.csl_refine): starting from M1, build a NEW anchor
+            set from M1's correct predictions, then fine-tune the classifier with a fresh LDAL
+            loss targeting tail + medium classes plus the same anchor terms, gated against
+            M1. If no epoch passes, M1 is kept.
+
+        Selection runs on validation only. Test is evaluated once at the end of each phase,
+        for the report.
+        """
         print("\n" + "="*80)
-        print("STEP 6: TRAINING WITH SYNTHETIC DATA")
+        print("STEP 6: TRAINING WITH SYNTHETIC DATA (phase A: generation fit, "
+              "phase B: CSL refinement)")
         print("="*80)
-        
+
         training_config = self.config['training']
         num_classes = self.config['model']['num_classes']
-        
-        # Baseline is measured on the current model, so improvements are attributable to
-        # this round rather than to whatever the previous round left behind.
-        _, baseline_acc, baseline_class_acc = self._evaluate()
-        baseline_tail_acc = self._group_accuracy(baseline_class_acc, self.tail_classes)
-        baseline_head_acc = self._group_accuracy(baseline_class_acc, self.head_classes)
-        
-        print(f"\nBaseline Performance:")
-        print(f"  Overall Accuracy: {baseline_acc:.2f}%")
-        print(f"  Tail Classes Accuracy: {baseline_tail_acc:.2f}%")
-        print(f"  Head Classes Accuracy: {baseline_head_acc:.2f}%")
-        
+        round_idx = len(self.metrics['generation_rounds'])
+
+        # Round start (the model the previous stage returned). The round's top-level deltas,
+        # which the early-stop threshold reads, are measured against it.
+        _, start_acc, start_class_acc = self._evaluate(split='val')
+        start_val = self._group_snapshot(start_acc, start_class_acc)
+        test_before = self._snapshot_from_metrics(prefix='test_')
+
         print("\nPreparing augmented training data...")
-        synthetic_datasets = []
+        synthetic_x, synthetic_y = [], []
         synthetic_counts = defaultdict(int)
-        
         for cls_idx, features in synthetic_features.items():
             cls_idx = int(cls_idx)
             if features.shape[0] == 0:
                 continue
-            labels = torch.full((features.shape[0],), cls_idx, dtype=torch.long)
-            synthetic_datasets.append(TensorDataset(features.float(), labels))
+            synthetic_x.append(features.float().view(features.shape[0], -1))
+            synthetic_y.append(torch.full((features.shape[0],), cls_idx, dtype=torch.long))
             synthetic_counts[cls_idx] += features.shape[0]
             print(f"  Class {cls_idx}: {features.shape[0]} synthetic samples")
-        
         total_synthetic = sum(synthetic_counts.values())
-        if not synthetic_datasets:
+
+        def _round_summary(final_val, test_after, phases):
+            keys = ['overall', 'tail', 'medium', 'head']
+            test_summary = {k: test_after[k] - test_before[k] for k in keys}
+            test_summary.update({f'baseline_{k}': test_before[k] for k in keys})
+            test_summary.update({f'augmented_{k}': test_after[k] for k in keys})
+            summary = {'split': 'val'}
+            summary.update({k: final_val[k] - start_val[k] for k in keys})
+            summary.update({f'baseline_{k}': start_val[k] for k in keys})
+            summary.update({f'augmented_{k}': final_val[k] for k in keys})
+            phase_a = phases.get('phase_a') or {}
+            summary.update({
+                'synthetic_samples': total_synthetic,
+                # Kept for compatibility: the phase-A accepted epoch (-1 = start model kept).
+                'selected_epoch': phase_a.get('accepted_epoch', -1),
+                'head_flip_rate': phase_a.get('final_head_flip_rate', 0.0),
+                'head_flip_count': phase_a.get('final_head_flip_count', 0),
+                'epoch_log': phase_a.get('epoch_log', []),
+                'synthetic_loss': training_config.get('synthetic_loss', 'balanced_softmax'),
+                'synthetic_sampler': training_config.get('synthetic_sampler', 'random'),
+                'anchor_scope': training_config.get('anchor_scope', 'none'),
+                'anchor_set_size': phase_a.get('anchor_set_size', 0),
+                'test': test_summary,
+            })
+            summary.update(phases)
+            return summary
+
+        if not synthetic_x:
             print("⚠ No synthetic features available, skipping augmented training")
-            return {
-                'overall': 0.0, 'tail': 0.0, 'head': 0.0,
-                'baseline_overall': baseline_acc, 'baseline_tail': baseline_tail_acc,
-                'baseline_head': baseline_head_acc,
-                'augmented_overall': baseline_acc, 'augmented_tail': baseline_tail_acc,
-                'augmented_head': baseline_head_acc,
-                'synthetic_samples': 0
-            }
-        
-        combined_synthetic = ConcatDataset(synthetic_datasets)
+            return _round_summary(start_val, test_before, {'phase_a': None, 'phase_b': None})
+
+        synthetic_x = torch.cat(synthetic_x)
+        synthetic_y = torch.cat(synthetic_y)
         print(f"\nTotal synthetic samples: {total_synthetic}")
         print(f"Total real samples: {len(self.train_loader.dataset)}")
-        
+
+        # Per-class counts of the augmented training set (real + synthetic), for the
+        # balanced-softmax prior and the class-balanced sampler (Fix 5).
+        augmented_counts = torch.tensor(
+            [self.samples_per_class[c] + synthetic_counts.get(c, 0) for c in range(num_classes)],
+            dtype=torch.float32)
+
         freeze_backbone = training_config['freeze_backbone_in_synthetic']
         use_precomputed = freeze_backbone and training_config['precompute_real_features']
-        
+        anchor_scope = training_config.get('anchor_scope', 'none')
+        if anchor_scope not in ('none', 'head', 'head_and_correct_tail'):
+            raise ValueError(f"training.anchor_scope must be 'none', 'head' or "
+                             f"'head_and_correct_tail', got {anchor_scope!r}")
+        data = {'synthetic_x': synthetic_x, 'synthetic_y': synthetic_y,
+                'augmented_counts': augmented_counts, 'use_precomputed': use_precomputed}
         if use_precomputed:
-            augmented_loader = self._create_feature_dataloader(combined_synthetic)
-            print("Training mode: classifier retraining on precomputed real + synthetic features")
-        else:
-            augmented_loader = self._create_hybrid_dataloader(combined_synthetic)
-            print("Training mode: hybrid batches of real images and synthetic features")
-        
-        # Restrict optimization to the classifier when the backbone is frozen. Synthetic
-        # features were produced by the current backbone; letting it drift would leave them
-        # describing a feature space that no longer exists.
+            data['real_x'], data['real_y'] = self._ordered_real_features()
+
+        # ---- Phase A: generation fit ----
+        phase_a = self._run_synthetic_phase(
+            'A', round_idx, data, epochs=epochs,
+            criterion=self._build_synthetic_criterion(augmented_counts),
+            lr_scale=training_config['synthetic_lr_scale'],
+            anchor_scope=anchor_scope, anchor_tag='')
+        phases = {'phase_a': phase_a, 'phase_b': None}
+
+        # ---- Phase B: CSL refinement from M1 ----
+        if training_config.get('csl_refine', True):
+            if not use_precomputed:
+                print("\nPhase B (CSL refinement) needs the precomputed-feature path; skipped.")
+                phases['phase_b'] = {'skipped': 'needs precomputed-feature path'}
+            else:
+                targets = sorted(set(self.tail_classes) | set(self.medium_classes))
+                ldal = LDALLossFunc(
+                    target_minority_classes=targets, num_classes=num_classes,
+                    tau=training_config.get('ldal_tau', 5.0),
+                    alpha=training_config.get('ldal_alpha', 1.0),
+                    epsilon=training_config.get('ldal_epsilon', 1.0)).to(self.device)
+                print(f"\nPhase B loss: fresh LDAL (alpha={training_config.get('ldal_alpha', 1.0)}, "
+                      f"targets = {len(targets)} tail + medium classes)")
+                phases['phase_b'] = self._run_synthetic_phase(
+                    'B', round_idx, data,
+                    epochs=int(training_config.get('csl_refine_epochs', 10)),
+                    criterion=ldal,
+                    lr_scale=float(training_config.get('csl_refine_lr_scale', 0.01)),
+                    anchor_scope=anchor_scope, anchor_tag='_csl')
+
+        final_val = (phases['phase_b'] if phases['phase_b'] and 'final_val' in phases['phase_b']
+                     else phase_a)['final_val']
+        test_after = self._snapshot_from_metrics(prefix='test_')
+        summary = _round_summary(final_val, test_after, phases)
+
+        # Short per-round table
+        print("\n" + "="*80)
+        print(f"ROUND {round_idx} SUMMARY (validation; test at each phase end, report only)")
+        print("="*80)
+        print(f"{'Model':<22}{'Val':>8}{'Tail':>8}{'Head':>8}{'Flips':>10}{'Epoch':>7}{'Test':>8}")
+        print(f"{'Round start':<22}{start_val['overall']:>7.2f}%{start_val['tail']:>7.2f}%"
+              f"{start_val['head']:>7.2f}%{'-':>10}{'-':>7}{test_before['overall']:>7.2f}%")
+        for name, phase in (('A: generation fit', phases['phase_a']),
+                            ('B: CSL refinement', phases['phase_b'])):
+            if not phase or 'final_val' not in phase:
+                continue
+            fv = phase['final_val']
+            print(f"{name:<22}{fv['overall']:>7.2f}%{fv['tail']:>7.2f}%{fv['head']:>7.2f}%"
+                  f"{phase['final_head_flip_count']:>4}/{phase['head_flip_denominator']:<5}"
+                  f"{phase['accepted_epoch']:>7}{phase['test']['overall']:>7.2f}%")
+        return summary
+
+    def _run_synthetic_phase(self, phase, round_idx, data, epochs, criterion, lr_scale,
+                             anchor_scope, anchor_tag):
+        """
+        One gated classifier-retraining phase on real + synthetic features.
+
+        The reference is the model at the start of the phase: anchors are its correct real
+        training predictions, and the gate compares against its validation numbers. If no
+        epoch passes the gate the reference model is restored unchanged. Test is evaluated
+        once at the end, for the report.
+        """
+        training_config = self.config['training']
+        freeze_backbone = training_config['freeze_backbone_in_synthetic']
+        use_precomputed = data['use_precomputed']
+        sampler_mode = training_config.get('synthetic_sampler', 'random')
+        label = f"round {round_idx} phase {phase}"
+
+        print("\n" + "-"*80)
+        print(f"PHASE {phase} ({'generation fit' if phase == 'A' else 'CSL refinement'})")
+        print("-"*80)
+
+        # Reference model on validation, with per-sample predictions for the flip metric.
+        _, ref_acc, ref_class_acc, ref_preds = self._evaluate(split='val', return_preds=True)
+        ref = self._group_snapshot(ref_acc, ref_class_acc)
+        head_set = set(self.head_classes)
+        ref_head_correct = ref_preds[0].eq(ref_preds[1]) & torch.tensor(
+            [int(y) in head_set for y in ref_preds[1].tolist()], dtype=torch.bool)
+        denom = int(ref_head_correct.sum())
+        print(f"Reference on validation: overall {ref['overall']:.2f}%, tail {ref['tail']:.2f}%, "
+              f"head {ref['head']:.2f}% ({denom} correct head val samples)")
+
         classifier = self._get_classifier()
+        if use_precomputed:
+            augmented_loader = self._create_feature_dataloader(
+                data['real_x'], data['real_y'], data['synthetic_x'], data['synthetic_y'],
+                data['augmented_counts'], sampler_mode)
+        else:
+            # The anchor set only exists on the precomputed-feature path: there the real
+            # samples are fixed vectors with stable indices.
+            if anchor_scope != 'none':
+                raise NotImplementedError(
+                    "The anchor-set regulariser (training.anchor_scope) needs the precomputed-"
+                    "feature path (freeze_backbone_in_synthetic and precompute_real_features "
+                    "both True). Set training.anchor_scope='none' to use the hybrid path.")
+            if sampler_mode != 'random':
+                raise NotImplementedError(
+                    "training.synthetic_sampler='class_balanced' is only implemented for the "
+                    "precomputed-feature path")
+            augmented_loader = self._create_hybrid_dataloader(
+                TensorDataset(data['synthetic_x'], data['synthetic_y']))
+
+        anchor = None
+        if use_precomputed and anchor_scope != 'none':
+            anchor = self._build_anchor_set(classifier, data['real_x'], data['real_y'],
+                                            anchor_scope, round_idx, tag=anchor_tag)
+
         for param in self.model.parameters():
             param.requires_grad = not freeze_backbone
         for param in classifier.parameters():
             param.requires_grad = True
-        
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
-        print(f"Trainable parameters: {sum(p.numel() for p in trainable_params):,}"
-              f"{' (classifier only)' if freeze_backbone else ''}")
-        
         optimizer = torch.optim.SGD(
-            trainable_params,
-            lr=training_config['lr'] * training_config['synthetic_lr_scale'],
-            momentum=training_config['momentum'],
-            weight_decay=training_config['weight_decay']
-        )
-        
-        # In synthetic retraining, data is already physically balanced with synthetic features.
-        # Use clean Cross-Entropy to prevent double-correction and preserve learned head-class boundaries.
-        class CEOnlyCriterion(torch.nn.Module):
-            def forward(self, labels, outputs, epoch=None):
-                return F.cross_entropy(outputs, labels.squeeze().long())
-        
-        criterion = CEOnlyCriterion()
-        
-        print(f"\nTraining with augmented data for {epochs} epochs...")
-        best_tail_acc = baseline_tail_acc
-        best_val_acc = baseline_acc
-        # Guarantee safety: initialize best_state with baseline so the pipeline never regresses
+            trainable_params, lr=training_config['lr'] * lr_scale,
+            momentum=training_config['momentum'], weight_decay=training_config['weight_decay'])
+        print(f"Trainable parameters: {sum(p.numel() for p in trainable_params):,}"
+              f"{' (classifier only)' if freeze_backbone else ''}; lr scale {lr_scale}")
+
+        anchor_T = float(training_config.get('anchor_temperature', 2.0))
+        anchor_lambda = float(training_config.get('anchor_lambda', 1.0))
+        margin_lambda = float(training_config.get('anchor_margin_lambda', 1.0))
+        margin_m = float(training_config.get('anchor_margin', 0.0))
+        max_flip = float(training_config.get('max_head_flip_rate', 0.03))
+        patience = training_config['synthetic_patience']
+
+        best_val_acc = ref['overall']
         best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
         best_epoch = -1
         epochs_without_gain = 0
-        patience = training_config['synthetic_patience']
-        
+        epoch_log = []
+
         self.metrics['stage_boundaries'].append({
             'index': len(self.metrics['epoch_accuracies']),
-            'label': f"round {len(self.metrics['generation_rounds'])} synthetic"
+            'label': label,
         })
-        
+
         for epoch in range(epochs):
             # A frozen backbone must stay in eval mode: updating BatchNorm statistics would
             # shift the feature space the synthetic features were extracted from.
             self.model.eval() if freeze_backbone else self.model.train()
-            
-            epoch_loss = 0.0
-            correct = 0
-            total = 0
-            
-            pbar = tqdm(augmented_loader, desc=f"Epoch [{epoch+1}/{epochs}]")
-            
-            for batch_idx, (data, labels) in enumerate(pbar):
-                data, labels = data.to(self.device), labels.to(self.device)
+            epoch_loss, anchor_loss_sum, correct, total = 0.0, 0.0, 0, 0
+
+            pbar = tqdm(augmented_loader, desc=f"Phase {phase} epoch [{epoch+1}/{epochs}]")
+            for batch in pbar:
+                x, labels = batch[0].to(self.device), batch[1].to(self.device)
+                sample_idx = batch[2] if len(batch) > 2 else None
                 optimizer.zero_grad()
-                
-                if data.dim() == 4:  # Images (B, C, H, W)
-                    outputs, feature_data = self.model(data, return_features=True)
-                else:  # Features (B, D) bypass the backbone and go straight to the classifier
-                    if data.dim() > 2:
-                        data = data.view(data.size(0), -1)
-                    # Feature-space jitter for data augmentation on precomputed features:
-                    # Gives real head features smooth margins, preventing decision boundary collapse
-                    jitter = torch.randn_like(data) * 0.02
-                    outputs = classifier(data + jitter)
-                    feature_data = data
-                
+
+                if x.dim() == 4:  # Images (B, C, H, W)
+                    outputs, feature_data = self.model(x, return_features=True)
+                    is_real_image_batch = True
+                else:  # Features (B, D) go straight to the classifier
+                    if x.dim() > 2:
+                        x = x.view(x.size(0), -1)
+                    # Small feature-space jitter, so real head features keep smooth margins.
+                    outputs = classifier(x + torch.randn_like(x) * 0.02)
+                    feature_data = x
+                    is_real_image_batch = False
+
                 loss = criterion(labels, outputs, epoch)
+                if anchor is not None and sample_idx is not None:
+                    anchor_term = self._anchor_loss(anchor, sample_idx, outputs, anchor_T,
+                                                    anchor_lambda, margin_lambda, margin_m)
+                    if anchor_term is not None:
+                        loss = loss + anchor_term
+                        anchor_loss_sum += anchor_term.item() * labels.size(0)
+
                 loss.backward()
                 grad_clip = training_config.get('grad_clip', 1.0)
                 if grad_clip is not None and grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip)
                 optimizer.step()
-                
-                self.memory_manager.update_memory_from_features(labels, feature_data.detach())
-                
+
+                # Fix 3: prototypes stay real-data-only; with a frozen backbone nothing new.
+                if is_real_image_batch and not freeze_backbone:
+                    self.memory_manager.update_memory_from_features(labels, feature_data.detach())
+
                 epoch_loss += loss.item() * labels.size(0)
-                _, predicted = outputs.max(1)
                 total += labels.size(0)
-                correct += predicted.eq(labels).sum().item()
-                
-                pbar.set_postfix({
-                    'loss': f'{epoch_loss/total:.3f}',
-                    'acc': f'{100.*correct/total:.1f}%'
-                })
-            
-            # Validation after each epoch
-            _, val_acc, class_accuracies = self._evaluate(epoch)
-            tail_acc = self._group_accuracy(class_accuracies, self.tail_classes)
-            head_acc = self._group_accuracy(class_accuracies, self.head_classes)
-            
-            # Recorded into the same series as initial training, so the final report and the
-            # next round's baseline both see the effect of synthetic data.
-            self._record_evaluation(epoch_loss / max(1, total), val_acc, class_accuracies)
-            
-            print(f"\n  Epoch {epoch+1} Results:")
-            print(f"    Training Accuracy: {100.*correct/total:.2f}%")
-            print(f"    Validation Accuracy: {val_acc:.2f}% (baseline {baseline_acc:.2f}%)")
-            print(f"    Tail Classes Accuracy: {tail_acc:.2f}% (baseline {baseline_tail_acc:.2f}%)")
-            print(f"    Head Classes Accuracy: {head_acc:.2f}% (baseline {baseline_head_acc:.2f}%)")
-            
-            # Prioritize overall benchmark accuracy while ensuring tail does not regress below baseline
-            is_better = (val_acc > best_val_acc and tail_acc >= baseline_tail_acc)
-            if not is_better and abs(val_acc - best_val_acc) < 1e-4 and tail_acc > best_tail_acc:
-                is_better = True
-                
-            if is_better:
+                correct += outputs.argmax(1).eq(labels).sum().item()
+                pbar.set_postfix({'loss': f'{epoch_loss/total:.3f}',
+                                  'acc': f'{100.*correct/total:.1f}%'})
+
+            # Validation (selection only; no test here).
+            _, val_acc, class_acc, val_preds = self._evaluate(epoch, split='val', return_preds=True)
+            tail_acc = self._group_accuracy(class_acc, self.tail_classes)
+            head_acc = self._group_accuracy(class_acc, self.head_classes)
+            flip_rate, flip_count = self._head_flip_stats(ref_head_correct, val_preds)
+            self._record_evaluation(epoch_loss / max(1, total), val_acc, class_acc)
+
+            accepted, reason = self._gate_decision(
+                val_acc, tail_acc, head_acc, flip_rate,
+                best_val_acc, ref['tail'], ref['head'], max_flip)
+            epoch_log.append({
+                'epoch': epoch, 'val_overall': val_acc, 'val_tail': tail_acc,
+                'val_head': head_acc, 'head_flip_rate': flip_rate,
+                'head_flip_count': flip_count, 'head_flip_denominator': denom,
+                'tail_delta_vs_m1': tail_acc - ref['tail'],
+                'anchor_loss': anchor_loss_sum / max(1, total),
+                'accepted': accepted, 'reason': reason,
+            })
+            print(f"  Phase {phase} epoch {epoch+1}: val {val_acc:.2f}% (ref {ref['overall']:.2f}), "
+                  f"tail {tail_acc:.2f}% ({tail_acc - ref['tail']:+.2f}), "
+                  f"head {head_acc:.2f}% ({head_acc - ref['head']:+.2f}), "
+                  f"flips {flip_count}/{denom} ({100*flip_rate:.2f}%) -> {reason}")
+
+            if accepted:
                 best_val_acc = val_acc
-                best_tail_acc = tail_acc
                 best_epoch = epoch
-                best_state = {k: v.detach().cpu().clone()
-                              for k, v in self.model.state_dict().items()}
+                best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
                 epochs_without_gain = 0
-                
                 checkpoint_path = os.path.join(
                     self.config['paths']['checkpoint_dir'],
-                    f"model_synthetic_round{len(self.metrics['generation_rounds'])}_acc{val_acc:.2f}_tail{tail_acc:.2f}.pt"
-                )
-                torch.save({
-                    'model_state_dict': self.model.state_dict(),
-                    'optimizer_state_dict': optimizer.state_dict(),
-                    'epoch': epoch,
-                    'accuracy': val_acc,
-                    'tail_accuracy': tail_acc
-                }, checkpoint_path)
-                print(f"    ✓ Checkpoint saved: {checkpoint_path} (Val: {val_acc:.2f}%, Tail: {tail_acc:.2f}%)")
+                    f"model_synthetic_round{round_idx}_phase{phase}_acc{val_acc:.2f}_tail{tail_acc:.2f}.pt")
+                torch.save({'model_state_dict': self.model.state_dict(), 'epoch': epoch,
+                            'phase': phase, 'accuracy': val_acc, 'tail_accuracy': tail_acc,
+                            'head_flip_rate': flip_rate}, checkpoint_path)
             else:
                 epochs_without_gain += 1
                 if epochs_without_gain >= patience:
-                    print(f"    Overall accuracy has not improved for {patience} epochs, "
-                          f"stopping the synthetic stage early")
+                    print(f"  No accepted epoch for {patience} epochs; stopping phase {phase}")
                     break
-        
-        # Leave the model fully trainable for any later stage
+
         for param in self.model.parameters():
             param.requires_grad = True
-        
-        # Return the best-tail model rather than whatever the last epoch produced. Continued
-        # training on the augmented set keeps improving training accuracy while tail accuracy
-        # falls, so the last epoch is systematically worse than the one selected here.
-        if training_config['restore_best_synthetic'] and best_state is not None:
-            self.model.load_state_dict(best_state)
-            print(f"\nRestored best model from synthetic epoch {best_epoch + 1} "
-                  f"(tail {best_tail_acc:.2f}%)")
-        
-        # Final evaluation
-        _, final_acc, final_class_acc = self._evaluate()
-        final_tail_acc = self._group_accuracy(final_class_acc, self.tail_classes)
-        final_head_acc = self._group_accuracy(final_class_acc, self.head_classes)
-        
-        # The metrics series has to end on the model this stage actually returns, otherwise
-        # the report and plots describe a model that was discarded.
-        self._replace_last_evaluation(final_acc, final_class_acc)
-        
-        improvement = {
-            'overall': final_acc - baseline_acc,
-            'tail': final_tail_acc - baseline_tail_acc,
-            'head': final_head_acc - baseline_head_acc,
-            'baseline_overall': baseline_acc,
-            'baseline_tail': baseline_tail_acc,
-            'baseline_head': baseline_head_acc,
-            'augmented_overall': final_acc,
-            'augmented_tail': final_tail_acc,
-            'augmented_head': final_head_acc,
-            'synthetic_samples': total_synthetic
-        }
-        
-        print("\n" + "="*80)
-        print("TRAINING RESULTS")
-        print("="*80)
-        print(f"Overall Accuracy Improvement: {improvement['overall']:+.2f} pp")
-        print(f"Tail Classes Improvement: {improvement['tail']:+.2f} pp")
-        print(f"Head Classes Change: {improvement['head']:+.2f} pp")
-        print(f"\nFinal Performance:")
-        print(f"  Overall: {final_acc:.2f}%")
-        print(f"  Tail Classes: {final_tail_acc:.2f}%")
-        print(f"  Head Classes: {final_head_acc:.2f}%")
-        
-        return improvement
 
-    def _create_feature_dataloader(self, synthetic_dataset):
+        if training_config['restore_best_synthetic']:
+            self.model.load_state_dict(best_state)
+            if best_epoch < 0:
+                print(f"\nPhase {phase}: no epoch passed the gate; keeping the reference model")
+            else:
+                print(f"\nPhase {phase}: restored accepted epoch {best_epoch + 1}")
+
+        _, final_acc, final_class_acc, final_preds = self._evaluate(split='val', return_preds=True)
+        final_flip, final_flip_count = self._head_flip_stats(ref_head_correct, final_preds)
+        self._replace_last_evaluation(final_acc, final_class_acc)
+        final_val = self._group_snapshot(final_acc, final_class_acc)
+        test_acc, test_class_acc = self._record_stage_test(label)
+        test = self._group_snapshot(test_acc, test_class_acc)
+
+        return {
+            'reference_val': {k: ref[k] for k in ('overall', 'tail', 'medium', 'head')},
+            'final_val': {k: final_val[k] for k in ('overall', 'tail', 'medium', 'head')},
+            'test': {k: test[k] for k in ('overall', 'tail', 'medium', 'head')},
+            'accepted_epoch': (best_epoch if training_config['restore_best_synthetic']
+                               else len(epoch_log) - 1),
+            'final_head_flip_rate': final_flip,
+            'final_head_flip_count': final_flip_count,
+            'head_flip_denominator': denom,
+            'anchor_scope': anchor_scope,
+            'anchor_set_size': int(anchor['mask'].sum()) if anchor is not None else 0,
+            'lr_scale': lr_scale,
+            'epochs_run': len(epoch_log),
+            'epoch_log': epoch_log,
+        }
+
+    def _build_synthetic_criterion(self, augmented_counts):
         """
-        Build a feature-only loader combining precomputed real features with synthetic ones.
-        
-        Valid only while the backbone is frozen: real features are then constant, so there is
-        nothing to gain from re-running the backbone on augmented images every epoch.
+        Fix 5: loss for the synthetic stage, from training.synthetic_loss.
+
+        The augmented set is still very imbalanced, so plain CE ('ce', the old behaviour)
+        re-learns the head prior and undoes LDAL's rebalancing. 'balanced_softmax' (default)
+        adds log(class count) to the logits before CE (Ren et al., 2020), which cancels the
+        prior of the augmented set. 'ldal' trains with a fresh LDAL instance.
         """
+        mode = self.config['training'].get('synthetic_loss', 'balanced_softmax')
+        print(f"Synthetic-stage loss: {mode}")
+
+        if mode == 'ce':
+            class CEOnlyCriterion(torch.nn.Module):
+                def forward(self, labels, outputs, epoch=None):
+                    return F.cross_entropy(outputs, labels.view(-1).long())
+            return CEOnlyCriterion()
+
+        if mode == 'balanced_softmax':
+            log_counts = torch.log(augmented_counts.clamp(min=1.0)).to(self.device)
+            class BalancedSoftmaxCriterion(torch.nn.Module):
+                def forward(self, labels, outputs, epoch=None):
+                    return F.cross_entropy(outputs + log_counts, labels.view(-1).long())
+            return BalancedSoftmaxCriterion()
+
+        if mode == 'ldal':
+            training = self.config['training']
+            num_classes = self.config['model']['num_classes']
+            scope = training.get('ldal_target_scope', 'all')
+            targets = list(range(num_classes)) if scope == 'all' else list(self.tail_classes)
+            return LDALLossFunc(
+                target_minority_classes=targets, num_classes=num_classes,
+                tau=training.get('ldal_tau', 5.0), alpha=training.get('ldal_alpha', 1.0),
+                epsilon=training.get('ldal_epsilon', 1.0)).to(self.device)
+
+        raise ValueError(f"training.synthetic_loss must be 'ce', 'balanced_softmax' or 'ldal', "
+                         f"got {mode!r}")
+
+    def _ordered_real_features(self):
+        """Real training features and labels as two tensors in a fixed order (by class)."""
         real_features = getattr(self, 'real_features', None)
         if real_features is None:
             real_features = self._extract_real_features()
             self.real_features = real_features
-        
-        feature_chunks = []
-        label_chunks = []
-        for cls_idx, features in real_features.items():
+        xs, ys = [], []
+        for cls_idx in sorted(real_features):
+            features = real_features[cls_idx]
             if len(features) == 0:
                 continue
-            feature_chunks.append(features.float())
-            label_chunks.append(torch.full((len(features),), int(cls_idx), dtype=torch.long))
-        
-        real_dataset = TensorDataset(torch.cat(feature_chunks), torch.cat(label_chunks))
-        combined = ConcatDataset([real_dataset, synthetic_dataset])
-        
-        print(f"Augmented dataset size: {len(combined)} feature vectors")
-        
+            xs.append(features.float().view(len(features), -1))
+            ys.append(torch.full((len(features),), int(cls_idx), dtype=torch.long))
+        return torch.cat(xs), torch.cat(ys)
+
+    def _build_anchor_set(self, classifier, real_x, real_y, scope, round_idx, tag=''):
+        """
+        Fix 6: store M1's correct predictions on the real training features.
+
+        For every real sample M1 classifies correctly (restricted to head classes when
+        scope='head'), keep its index, label, M1 logits and top-1 margin. Training then pulls
+        the new classifier toward M1's output on exactly these samples.
+
+        A frozen copy of M1's classifier is kept as well: the inputs are fixed feature
+        vectors, so it reproduces the stored logits exactly, and evaluating it per batch avoids
+        holding an N x C logit matrix on the device (430k x 8142 on iNaturalist).
+        """
+        import copy
+        m1_head = copy.deepcopy(classifier).eval()
+        for p in m1_head.parameters():
+            p.requires_grad = False
+
+        with torch.no_grad():
+            logits = torch.cat([m1_head(real_x[i:i + 4096].to(self.device)).cpu()
+                                for i in range(0, len(real_x), 4096)])
+        preds = logits.argmax(1)
+        correct = preds.eq(real_y)
+        if scope == 'head':
+            in_scope = torch.tensor([int(y) in set(self.head_classes) for y in real_y.tolist()])
+        else:  # 'head_and_correct_tail': correct samples of head, medium and tail classes
+            in_scope = torch.ones_like(correct)
+        mask = correct & in_scope
+
+        top2 = logits.topk(2, dim=1).values
+        margins = top2[:, 0] - top2[:, 1]
+
+        indices = mask.nonzero(as_tuple=True)[0]
+        record = {
+            'round': round_idx,
+            'scope': scope,
+            'indices': indices,
+            'labels': real_y[indices],
+            'margins': margins[indices],
+            'num_real': len(real_y),
+        }
+        # The logits themselves are saved when that is a reasonable size (all CIFAR and
+        # ImageNet-LT runs); beyond that the frozen M1 classifier saved alongside reproduces
+        # them exactly from the features.
+        if len(indices) * logits.shape[1] <= 50_000_000:
+            record['logits'] = logits[indices]
+        record['m1_classifier_state'] = {k: v.cpu() for k, v in m1_head.state_dict().items()}
+        # tag '' for phase A (anchor_set_round{r}.pt), '_csl' for phase B.
+        path = os.path.join(self.config['paths']['checkpoint_dir'],
+                            f"anchor_set_round{round_idx}{tag}.pt")
+        torch.save(record, path)
+
+        per_group = {
+            name: int(sum(1 for y in record['labels'].tolist() if y in set(group)))
+            for name, group in (('head', self.head_classes), ('medium', self.medium_classes),
+                                ('tail', self.tail_classes))
+        }
+        print(f"Anchor set ({scope}): {len(indices)} of {len(real_y)} real samples "
+              f"M1 classifies correctly {per_group}; saved to {path}")
+
+        return {'mask': mask.to(self.device), 'm1_head': m1_head,
+                'real_x': real_x}
+
+    def _anchor_loss(self, anchor, sample_idx, outputs, T, kl_lambda, margin_lambda, margin_m):
+        """
+        Fix 6: anchor regulariser for the anchor samples in a batch.
+
+            kl_lambda * T^2 * KL(softmax(z_M1 / T) || softmax(z / T))
+          + margin_lambda * mean relu(m - (z[y_M1] - max_{k != y_M1} z[k]))
+
+        Synthetic samples carry index -1 and are never anchors. The teacher logits come from
+        the frozen M1 classifier on the clean (un-jittered) real feature.
+        """
+        sample_idx = sample_idx.to(self.device)
+        is_real = sample_idx >= 0
+        if not bool(is_real.any()):
+            return None
+        rows = is_real.nonzero(as_tuple=True)[0]
+        idx = sample_idx[rows]
+        sel = anchor['mask'][idx]
+        if not bool(sel.any()):
+            return None
+        rows, idx = rows[sel], idx[sel]
+
+        with torch.no_grad():
+            teacher = anchor['m1_head'](anchor['real_x'][idx.cpu()].to(self.device))
+        student = outputs[rows]
+
+        kl = F.kl_div(F.log_softmax(student / T, dim=1), F.log_softmax(teacher / T, dim=1),
+                      log_target=True, reduction='batchmean') * (T * T)
+
+        y_m1 = teacher.argmax(1)
+        target_logit = student.gather(1, y_m1.unsqueeze(1)).squeeze(1)
+        others = student.scatter(1, y_m1.unsqueeze(1), float('-inf'))
+        margin = target_logit - others.max(1).values
+        hinge = F.relu(margin_m - margin).mean()
+
+        # Averaged over anchor rows, then scaled by their share of the batch so the term's
+        # weight relative to the main loss does not depend on how many anchors a batch holds.
+        share = len(rows) / outputs.size(0)
+        return share * (kl_lambda * kl + margin_lambda * hinge)
+
+    def _create_feature_dataloader(self, real_x, real_y, synthetic_x, synthetic_y,
+                                   augmented_counts, sampler_mode='random'):
+        """
+        Build a feature-only loader combining precomputed real features with synthetic ones.
+
+        Valid only while the backbone is frozen: real features are then constant, so there is
+        nothing to gain from re-running the backbone on augmented images every epoch.
+
+        Each item is (feature, label, index): real samples carry their position in real_x so
+        the anchor set (Fix 6) can be looked up; synthetic samples carry -1.
+        """
+        features = torch.cat([real_x, synthetic_x])
+        labels = torch.cat([real_y, synthetic_y])
+        indices = torch.cat([torch.arange(len(real_x)),
+                             torch.full((len(synthetic_x),), -1, dtype=torch.long)])
+        combined = TensorDataset(features, labels, indices)
+
+        print(f"Augmented dataset size: {len(combined)} feature vectors "
+              f"(sampler: {sampler_mode})")
+
+        batch_size = self.config['dataset']['batch_size']
+        if sampler_mode == 'class_balanced':
+            # Fix 5: every class is drawn equally often; same number of samples per epoch.
+            weights = (1.0 / augmented_counts.clamp(min=1.0))[labels]
+            sampler = torch.utils.data.WeightedRandomSampler(
+                weights.double(), num_samples=len(combined), replacement=True)
+            return DataLoader(combined, batch_size=batch_size, sampler=sampler, num_workers=0)
+        if sampler_mode != 'random':
+            raise ValueError(f"training.synthetic_sampler must be 'random' or 'class_balanced', "
+                             f"got {sampler_mode!r}")
         return DataLoader(
             combined,
-            batch_size=self.config['dataset']['batch_size'],
+            batch_size=batch_size,
             shuffle=True,
             num_workers=0  # Tensors already live in memory; workers would only add overhead
         )
@@ -1390,20 +1986,34 @@ class MemoryConditionedOrchestrator:
             num_workers=self.config['dataset']['num_workers']
         )
     
-    def run_iterative_improvement(self, max_rounds=3):
-        """Run the complete iterative improvement pipeline."""
+    def run_iterative_improvement(self, max_rounds=3, baseline_only=False):
+        """
+        Run the complete iterative improvement pipeline.
+
+        With baseline_only (Fix 9) only steps 1-2 run, i.e. plain LDAL (or CSL) training with
+        no generation, and the same report is written. That reproduces the baseline under the
+        exact same split, backbone, seeds and evaluation protocol as the full pipeline.
+        """
         print("\n" + "="*80)
-        print("RUNNING ITERATIVE IMPROVEMENT PIPELINE")
+        print("RUNNING " + ("BASELINE ONLY (steps 1-2, no generation)" if baseline_only
+                            else "ITERATIVE IMPROVEMENT PIPELINE"))
         print("="*80)
-        
+        self.baseline_only = bool(baseline_only)
+        if baseline_only:
+            max_rounds = 0
+
         # Step 1: Create imbalanced dataset
         self.step1_create_imbalanced_dataset()
-        
+
+        # Fail fast: load the generation models before the long base training, not after it.
+        if max_rounds > 0:
+            self._preflight_generation_models()
+
         # Step 2: Train memory bank
-        initial_acc = self.step2_train_memory_bank(
+        self.step2_train_memory_bank(
             epochs=self.config['training']['initial_epochs']
         )
-        
+
         # Iterative improvement rounds
         threshold = self.config['generation']['tail_improvement_threshold']
         early_stop = self.config['generation']['early_stop_on_low_improvement']
@@ -1424,8 +2034,8 @@ class MemoryConditionedOrchestrator:
                     target_classes = sorted(list(set(self.tail_classes + getattr(self, 'medium_classes', []))))
                 print(f"Targeting {len(target_classes)} minority & medium classes for Round 1.")
             else:
-                # Rank tail classes by their current validation accuracy ascending
-                _, _, class_accuracies = self._evaluate()
+                # Rank tail classes by their current VALIDATION accuracy ascending (never test)
+                _, _, class_accuracies = self._evaluate(split='val')
                 sorted_tail = sorted(self.tail_classes, key=lambda c: class_accuracies.get(c, 0.0))
                 # Target the lower half of tail classes that still need the most improvement
                 target_classes = sorted_tail[:max(5, len(self.tail_classes) // 2)]
@@ -1455,7 +2065,7 @@ class MemoryConditionedOrchestrator:
             improvement['round'] = round_idx
             self.metrics['round_summaries'].append(improvement)
             
-            # Check improvement threshold
+            # Check improvement threshold (validation deltas; test is never consulted)
             if improvement['overall'] < threshold and improvement['tail'] < threshold:
                 print(f"\nImprovement below threshold "
                       f"(Overall: {improvement['overall']:+.2f} pp, Tail: {improvement['tail']:+.2f} pp < {threshold:.1f} pp)")
@@ -1464,9 +2074,68 @@ class MemoryConditionedOrchestrator:
                     break
                 print("Continuing anyway (early_stop_on_low_improvement is disabled).")
         
+        # Fix 7: choose the logit-adjustment strength on validation, then report test with it.
+        self._select_logit_adjustment()
+
         # Generate final report
         self._generate_final_report()
-    
+
+    def _group_snapshot(self, acc, class_acc):
+        """overall / group / per-class accuracy dict from one evaluation."""
+        return {
+            'overall': acc,
+            'tail': self._group_accuracy(class_acc, self.tail_classes),
+            'medium': self._group_accuracy(class_acc, self.medium_classes),
+            'head': self._group_accuracy(class_acc, self.head_classes),
+            'per_class': dict(class_acc),
+        }
+
+    def _select_logit_adjustment(self):
+        """
+        Fix 7: validation-tuned post-hoc logit adjustment of the final model.
+
+        outputs - tau * log(prior), prior = REAL training class counts. tau is picked from
+        training.logit_adjustment_grid by VALIDATION overall accuracy (ties keep the smaller
+        tau), and test is then reported both with that tau and with tau = 0. An explicit
+        training.logit_adjustment_tau > 0 in the config keeps overriding the search, as before.
+        """
+        print("\n" + "="*80)
+        print("LOGIT ADJUSTMENT (tau chosen on validation)")
+        print("="*80)
+        configured = float(self.config['training'].get('logit_adjustment_tau', 0.0))
+        result = {'source': None, 'val_grid': {}}
+
+        if configured > 0:
+            selected = configured
+            result['source'] = 'config'
+            print(f"  training.logit_adjustment_tau = {configured} is set; skipping the search")
+        else:
+            grid = [float(t) for t in self.config['training'].get(
+                'logit_adjustment_grid', [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])]
+            if 0.0 not in grid:
+                grid = [0.0] + grid
+            val_results = self._evaluate_tau_grid('val', grid)
+            selected, best = 0.0, -1.0
+            for tau in grid:
+                acc = val_results[tau][0]
+                result['val_grid'][str(tau)] = acc
+                print(f"  tau={tau:<5} val overall {acc:.2f}%")
+                if acc > best + 1e-9:
+                    selected, best = tau, acc
+            result['source'] = 'val_grid'
+            result['val_selected'] = self._group_snapshot(*val_results[selected])
+            result['val_no_la'] = self._group_snapshot(*val_results[0.0])
+
+        test_results = self._evaluate_tau_grid('test', sorted({0.0, selected}))
+        result['tau_selected'] = selected
+        result['test_selected'] = self._group_snapshot(*test_results[selected])
+        result['test_no_la'] = self._group_snapshot(*test_results[0.0])
+        self.logit_adjustment_result = result
+        self.config['training']['logit_adjustment_tau_selected'] = selected
+        print(f"  Selected tau = {selected}: test overall {result['test_selected']['overall']:.2f}% "
+              f"(tau 0: {result['test_no_la']['overall']:.2f}%)")
+        return result
+
     def _select_underperforming_classes(self, max_classes=None):
         """
         Dynamically identify classes that need synthetic support the most.
@@ -1476,7 +2145,7 @@ class MemoryConditionedOrchestrator:
         if max_classes is None:
             max_classes = len(self.tail_classes)
             
-        _, _, class_accuracies = self._evaluate()
+        _, _, class_accuracies = self._evaluate(split='val')
         num_classes = self.config['model']['num_classes']
         
         # Rank all classes by validation accuracy ascending
@@ -1640,69 +2309,98 @@ class MemoryConditionedOrchestrator:
         print("GENERATING FINAL REPORT")
         print("="*80)
         
-        baseline = self.baseline_snapshot or {}
+        # Headline numbers are TEST accuracies of the models chosen on validation. The
+        # validation numbers that drove those choices are reported alongside under
+        # `summary_val`, so the two can be told apart and compared.
+        val_baseline = self.baseline_snapshot or {}
+        baseline = val_baseline.get('test', {})
         baseline_per_class = baseline.get('per_class', {})
+        val_baseline_per_class = val_baseline.get('per_class', {})
         
-        final_overall = self.metrics['epoch_accuracies'][-1] if self.metrics['epoch_accuracies'] else 0.0
-        final_tail = self.metrics['tail_group_accuracies'][-1] if self.metrics['tail_group_accuracies'] else 0.0
-        final_head = self.metrics['head_group_accuracies'][-1] if self.metrics['head_group_accuracies'] else 0.0
-        final_medium = self.metrics['medium_group_accuracies'][-1] if self.metrics.get('medium_group_accuracies') else 0.0
+        final_test = self._snapshot_from_metrics(prefix='test_')
+        final_val = self._snapshot_from_metrics(prefix='')
+        
+        # Fix 7: the headline uses the validation-selected logit adjustment; the tau = 0
+        # numbers are kept alongside (summary_no_la, final_accuracies_no_la) so the effect of
+        # the adjustment can be separated from the effect of the method.
+        la = getattr(self, 'logit_adjustment_result', None)
+        final_test_la = la['test_selected'] if la else final_test
+        final_test_no_la = la['test_no_la'] if la else final_test
+        
+        def _summary(before, after):
+            keys = [('overall', 'overall'), ('head_group', 'head'),
+                    ('medium_group', 'medium'), ('tail_group', 'tail')]
+            return {
+                'before_synthetic': {k: before.get(src, 0.0) for k, src in keys},
+                'after_synthetic': {k: after.get(src, 0.0) for k, src in keys},
+                'delta': {k: after.get(src, 0.0) - before.get(src, 0.0) for k, src in keys},
+            }
         
         report = {
             'configuration': self.config,
+            'mode': 'baseline_only' if getattr(self, 'baseline_only', False) else 'full_pipeline',
+            'logit_adjustment_tau_selected': la['tau_selected'] if la else
+                float(self.config['training'].get('logit_adjustment_tau', 0.0)),
+            'logit_adjustment': ({k: v for k, v in la.items()
+                                  if k in ('source', 'tau_selected', 'val_grid')} if la else None),
+            'evaluation_protocol': {
+                'selection_split': 'val',
+                'reported_split': 'test',
+                'val_images': len(self.val_loader.dataset) if getattr(self, 'val_loader', None) else 0,
+                'test_images': len(self.test_loader.dataset) if getattr(self, 'test_loader', None) else 0,
+                'note': ('summary and final_accuracies are test accuracies of the models '
+                         'selected on validation, with the validation-selected logit '
+                         'adjustment tau; summary_no_la / final_accuracies_no_la are the same '
+                         'at tau = 0; summary_val holds the validation accuracies the '
+                         'selections were made on. Test is evaluated only at stage ends.'),
+            },
             'metrics': {
                 'total_rounds': len(self.metrics['generation_rounds']),
                 'synthetic_samples_generated': {
                     str(k): int(v) for k, v in self.metrics['synthetic_samples_generated'].items()
                 },
                 'final_accuracies': {},
+                'final_accuracies_no_la': {},
+                'final_val_accuracies': {},
                 'samples_per_class': {
                     self.class_names[i]: int(c) for i, c in enumerate(self.samples_per_class)
                 }
             },
             # Everything is measured against the state of the model after initial training and
             # before any synthetic data, which is the comparison the method is claiming.
-            'summary': {
-                'before_synthetic': {
-                    'overall': baseline.get('overall', 0.0),
-                    'head_group': baseline.get('head', 0.0),
-                    'medium_group': baseline.get('medium', 0.0),
-                    'tail_group': baseline.get('tail', 0.0)
-                },
-                'after_synthetic': {
-                    'overall': final_overall,
-                    'head_group': final_head,
-                    'medium_group': final_medium,
-                    'tail_group': final_tail
-                },
-                'delta': {
-                    'overall': final_overall - baseline.get('overall', 0.0),
-                    'head_group': final_head - baseline.get('head', 0.0),
-                    'medium_group': final_medium - baseline.get('medium', 0.0),
-                    'tail_group': final_tail - baseline.get('tail', 0.0)
-                }
-            },
+            'summary': _summary(baseline, final_test_la),
+            'summary_no_la': _summary(baseline, final_test_no_la),
+            'summary_val': _summary(val_baseline, final_val),
             'round_summaries': self.metrics['round_summaries'],
             'improvements': {}
         }
         
         # Per-class improvements over the pre-synthesis baseline
         for cls_idx in range(self.config['model']['num_classes']):
-            accs = self.metrics['class_accuracies'].get(cls_idx, [])
+            accs = self.metrics['test_class_accuracies'].get(cls_idx, [])
+            val_accs = self.metrics['class_accuracies'].get(cls_idx, [])
             if not accs:
                 continue
             
             initial = baseline_per_class.get(cls_idx, accs[0])
-            final = accs[-1]
+            final = final_test_no_la['per_class'].get(cls_idx, accs[-1])
+            final_la = final_test_la['per_class'].get(cls_idx, final)
+            val_initial = val_baseline_per_class.get(cls_idx, val_accs[0] if val_accs else 0.0)
+            val_final = val_accs[-1] if val_accs else 0.0
             group = 'tail' if cls_idx in self.tail_classes else 'head' if cls_idx in self.head_classes else 'medium'
             
             report['improvements'][self.class_names[cls_idx]] = {
                 'group': group,
                 'initial': initial,
                 'final': final,
-                'improvement': final - initial
+                'improvement': final - initial,
+                'final_la': final_la,
+                'val_initial': val_initial,
+                'val_final': val_final,
             }
-            report['metrics']['final_accuracies'][self.class_names[cls_idx]] = final
+            report['metrics']['final_accuracies'][self.class_names[cls_idx]] = final_la
+            report['metrics']['final_accuracies_no_la'][self.class_names[cls_idx]] = final
+            report['metrics']['final_val_accuracies'][self.class_names[cls_idx]] = val_final
         
         # Save report
         report_path = os.path.join(
@@ -1722,14 +2420,18 @@ class MemoryConditionedOrchestrator:
             for cls_idx, count in sorted(self.metrics['synthetic_samples_generated'].items()):
                 print(f"  {self.class_names[int(cls_idx)]}: {count} samples")
         
-        summary = report['summary']
-        print(f"\n{'Group':<12}{'Before':>12}{'After':>12}{'Change':>12}")
-        for label, key in [('Overall', 'overall'), ('Head', 'head_group'), ('Medium', 'medium_group'), ('Tail', 'tail_group')]:
-            print(f"{label:<12}{summary['before_synthetic'][key]:>11.2f}%"
-                  f"{summary['after_synthetic'][key]:>11.2f}%"
-                  f"{summary['delta'][key]:>+11.2f}")
+        tau_sel = report['logit_adjustment_tau_selected']
+        for title, summary in [(f'TEST, logit adjustment tau={tau_sel} (reported)', report['summary']),
+                               ('TEST, tau=0 (no logit adjustment)', report['summary_no_la']),
+                               ('VALIDATION, tau=0 (used for selection)', report['summary_val'])]:
+            print(f"\n{title}")
+            print(f"{'Group':<12}{'Before':>12}{'After':>12}{'Change':>12}")
+            for label, key in [('Overall', 'overall'), ('Head', 'head_group'), ('Medium', 'medium_group'), ('Tail', 'tail_group')]:
+                print(f"{label:<12}{summary['before_synthetic'][key]:>11.2f}%"
+                      f"{summary['after_synthetic'][key]:>11.2f}%"
+                      f"{summary['delta'][key]:>+11.2f}")
         
-        print("\nPer-class change (before → after synthetic training):")
+        print("\nPer-class TEST change (before → after synthetic training):")
         for cls_name, data in report['improvements'].items():
             print(f"  {cls_name:<12} [{data['group']:>6}]: "
                   f"{data['initial']:6.2f}% → {data['final']:6.2f}% ({data['improvement']:+.2f} pp)")
@@ -1757,7 +2459,11 @@ class MemoryConditionedOrchestrator:
         
         # Plot 2: Overall vs group accuracy, with stage boundaries marked
         ax = axes[0, 1]
-        ax.plot(epochs, self.metrics['epoch_accuracies'], label='Overall', linewidth=2)
+        ax.plot(epochs, self.metrics['epoch_accuracies'], label='Overall (val)', linewidth=2)
+        test_points = self.metrics.get('test_points', [])
+        if test_points:
+            ax.scatter([p['index'] + 1 for p in test_points], [p['overall'] for p in test_points],
+                       marker='*', s=120, color='black', zorder=5, label='Test (stage ends)')
         if self.metrics['tail_group_accuracies']:
             ax.plot(epochs, self.metrics['tail_group_accuracies'], label='Tail group', linewidth=2)
         if self.metrics['head_group_accuracies']:
@@ -1765,27 +2471,27 @@ class MemoryConditionedOrchestrator:
         self._mark_stages(ax)
         ax.set_xlabel('Evaluation')
         ax.set_ylabel('Accuracy (%)')
-        ax.set_title('Validation Accuracy Progress')
+        ax.set_title('Accuracy Progress (groups on validation)')
         ax.legend()
         ax.grid(True)
         
         # Plot 3: Tail class accuracy evolution
         ax = axes[1, 0]
         for cls_idx in self.tail_classes:
-            accs = self.metrics['class_accuracies'].get(cls_idx, [])
+            accs = self.metrics['test_class_accuracies'].get(cls_idx, [])
             if accs:
                 ax.plot(range(1, len(accs) + 1), accs, label=self.class_names[cls_idx])
         self._mark_stages(ax)
         ax.set_xlabel('Evaluation')
         ax.set_ylabel('Accuracy (%)')
-        ax.set_title('Tail Class Accuracy Evolution')
+        ax.set_title('Tail Class Test Accuracy Evolution')
         ax.legend()
         ax.grid(True)
         
         # Plot 4: Per-class accuracy before vs after synthetic training
         ax = axes[1, 1]
         num_classes = self.config['model']['num_classes']
-        baseline_per_class = (self.baseline_snapshot or {}).get('per_class', {})
+        baseline_per_class = (self.baseline_snapshot or {}).get('test', {}).get('per_class', {})
         
         class_labels = [self.class_names[i] for i in range(num_classes)]
         before = []
@@ -1793,7 +2499,7 @@ class MemoryConditionedOrchestrator:
         colors = []
         
         for cls_idx in range(num_classes):
-            accs = self.metrics['class_accuracies'].get(cls_idx, [])
+            accs = self.metrics['test_class_accuracies'].get(cls_idx, [])
             final = accs[-1] if accs else 0.0
             after.append(final)
             before.append(baseline_per_class.get(cls_idx, accs[0] if accs else 0.0))
@@ -1807,7 +2513,7 @@ class MemoryConditionedOrchestrator:
         ax.set_xticklabels(class_labels, rotation=45, ha='right')
         ax.set_xlabel('Class')
         ax.set_ylabel('Accuracy (%)')
-        ax.set_title('Class-wise Accuracy: Before vs After Synthetic Training')
+        ax.set_title('Class-wise Test Accuracy: Before vs After Synthetic Training')
         
         from matplotlib.patches import Patch
         legend_elements = [
@@ -1853,6 +2559,8 @@ def main():
                        help='Path to configuration file (JSON)')
     parser.add_argument('--rounds', type=int, default=3,
                        help='Maximum number of improvement rounds')
+    parser.add_argument('--arch', choices=ARCHITECTURE_CHOICES, default=None,
+                       help='Backbone override (default: config value)')
     parser.add_argument('--dataset',
                        choices=['cifar10', 'cifar100', 'imagenet_lt', 'inaturalist'],
                        default=None, help='Long-tailed benchmark to run on')
@@ -1872,6 +2580,9 @@ def main():
                        help='Random seed for weight init and shuffling (default: config value)')
     parser.add_argument('--gpu', type=int, default=0,
                        help='GPU device ID to use')
+    parser.add_argument('--baseline-only', action='store_true',
+                       help='Run steps 1-2 only (the LDAL/CSL baseline, no generation) and '
+                            'write the same report, for an apples-to-apples comparison')
     
     args = parser.parse_args()
     
@@ -1909,6 +2620,7 @@ def main():
     
     # Apply explicit command-line overrides
     overrides = [
+        ('model', 'architecture', args.arch),
         ('dataset', 'imbalance_ratio', args.imbalance_ratio),
         ('training', 'initial_epochs', args.initial_epochs),
         ('training', 'synthetic_epochs', args.synthetic_epochs),
@@ -1923,7 +2635,8 @@ def main():
     # Run the complete pipeline. The exit status has to reflect what happened: a long run
     # launched from a script and left unattended must not report success after failing.
     try:
-        orchestrator.run_iterative_improvement(max_rounds=args.rounds)
+        orchestrator.run_iterative_improvement(max_rounds=args.rounds,
+                                               baseline_only=args.baseline_only)
         print("\n" + "="*80)
         print("ORCHESTRATOR COMPLETED SUCCESSFULLY!")
         print("="*80)

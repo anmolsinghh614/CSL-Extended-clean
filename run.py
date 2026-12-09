@@ -19,6 +19,47 @@ from dataset_configs import get_dataset_config
 
 DATASET_CHOICES = ['cifar10', 'cifar100', 'imagenet_lt', 'inaturalist']
 
+# Fix 8: backbone choices and their feature widths live in the models package.
+from models import ARCH_CHOICES, feature_dim_for
+
+
+def parse_set_overrides(pairs):
+    """
+    Turn ['training.anchor_scope=none', 'training.anchor_lambda=0.5'] into a nested config
+    override. Values are read as JSON where possible (numbers, true/false, null, lists) and
+    as plain strings otherwise.
+    """
+    overrides = {}
+    for pair in pairs or []:
+        if '=' not in pair or '.' not in pair.split('=', 1)[0]:
+            raise ValueError(f"--set expects section.key=value, got {pair!r}")
+        dotted, raw = pair.split('=', 1)
+        section, key = dotted.split('.', 1)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = raw
+        overrides.setdefault(section, {})[key] = value
+    return overrides
+
+
+def _extra_args(parser):
+    """Options shared by test / full / custom."""
+    parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
+                        help='Override any config value, e.g. --set training.anchor_scope=none '
+                             '(repeatable)')
+    parser.add_argument('--baseline-only', action='store_true',
+                        help='Run steps 1-2 only (the LDAL baseline, no generation) and write '
+                             'the same report format')
+
+
+def _orchestrator_cmd(config_path, rounds, gpu=0, baseline_only=False):
+    cmd = [PYTHON_EXE, 'orchestrator.py', '--config', config_path, '--rounds', str(rounds),
+           '--gpu', str(gpu)]
+    if baseline_only:
+        cmd.append('--baseline-only')
+    return cmd
+
 # Windows defaults stdout to cp1252 when it is redirected to a file, which cannot encode the
 # status glyphs used below; without this, piping a run to a log file crashes on the first print.
 for _stream in (sys.stdout, sys.stderr):
@@ -101,7 +142,7 @@ def _dataset_config(dataset, arch=None, imbalance=None, overrides=None):
                   f"--imbalance {imbalance} does not apply and is ignored.")
 
     backbone = arch or protocol['backbone']
-    feature_dim = 2048 if backbone in ('ResNet50', 'ResNet101') else (512 if backbone in ('ResNet34',) else 64)
+    feature_dim = feature_dim_for(backbone)
 
     config = merge_config({
         'dataset': dataset_section,
@@ -134,10 +175,17 @@ def run_quick_test():
     print("Small-scale run to verify the pipeline works end to end.")
     print("Stable Diffusion is skipped; the feature-space DDPM path still runs.")
     
-    config_path = _write_config(get_test_config(), 'test_config.json')
+    parser = argparse.ArgumentParser(description='Quick smoke test')
+    _extra_args(parser)
+    args = parser.parse_args(sys.argv[2:])
+    overrides = parse_set_overrides(args.set)
+    if overrides:
+        print(f"Config overrides: {overrides}")
+    
+    config_path = _write_config(merge_config(overrides, base=get_test_config()),
+                                'test_config.json')
     return subprocess.run(
-        [PYTHON_EXE, 'orchestrator.py', '--config', config_path, '--rounds', '1']
-    ).returncode
+        _orchestrator_cmd(config_path, 1, baseline_only=args.baseline_only)).returncode
 
 
 def run_full_training():
@@ -145,7 +193,7 @@ def run_full_training():
     parser = argparse.ArgumentParser(description='Full training run')
     parser.add_argument('--dataset', choices=DATASET_CHOICES, default='cifar10',
                        help='Long-tailed benchmark to run on (default: cifar10)')
-    parser.add_argument('--arch', choices=['ResNet32', 'ResNet34', 'ResNet50'], default=None,
+    parser.add_argument('--arch', choices=ARCH_CHOICES, default=None,
                        help="Backbone; defaults to the benchmark's own (ResNet32 for CIFAR, "
                             "ResNet50 for ImageNet-LT and iNaturalist)")
     parser.add_argument('--imbalance', type=int, default=None,
@@ -157,6 +205,7 @@ def run_full_training():
     parser.add_argument('--batch-size', type=int, default=None,
                        help='Batch size (e.g. 256 for LDAL paper setup)')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID (default: 0)')
+    _extra_args(parser)
     args = parser.parse_args(sys.argv[2:])  # Skip 'run.py full'
     
     print("🔥 Running Full Training Mode...")
@@ -170,6 +219,7 @@ def run_full_training():
     if args.batch_size:
         overrides['dataset']['batch_size'] = args.batch_size
     config = _dataset_config(args.dataset, args.arch, args.imbalance, overrides=overrides)
+    config = merge_config(parse_set_overrides(args.set), base=config)
     print(f"  Dataset: {args.dataset} ({config['model']['num_classes']} classes)")
     print(f"  Backbone: {config['model']['architecture']}")
     print(f"  Imbalance ratio: {config['dataset']['imbalance_ratio']}")
@@ -179,12 +229,8 @@ def run_full_training():
         config, f'full_config_{args.dataset}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.json')
     
     rounds = str(config['generation']['generation_rounds'])
-    return subprocess.run([
-        PYTHON_EXE, 'orchestrator.py',
-        '--config', config_path,
-        '--rounds', rounds,
-        '--gpu', str(args.gpu)
-    ]).returncode
+    return subprocess.run(_orchestrator_cmd(config_path, rounds, args.gpu,
+                                            args.baseline_only)).returncode
 
 
 def run_custom():
@@ -200,7 +246,7 @@ def run_custom():
     
     parser.add_argument('--dataset', choices=DATASET_CHOICES, default='cifar10',
                        help='Long-tailed benchmark to run on (default: cifar10)')
-    parser.add_argument('--arch', choices=['ResNet32', 'ResNet34', 'ResNet50'], default=None,
+    parser.add_argument('--arch', choices=ARCH_CHOICES, default=None,
                        help='Backbone; defaults to the benchmark ResNet32 for both CIFAR '
                             'variants')
     parser.add_argument('--imbalance', type=int, default=None,
@@ -252,6 +298,7 @@ def run_custom():
                        help='Min synthetic features floor for tail classes (default: 60)')
     parser.add_argument('--gpu', type=int, default=0,
                        help='GPU device ID (default: 0)')
+    _extra_args(parser)
     
     args = parser.parse_args(sys.argv[2:])  # Skip 'run.py custom'
     
@@ -283,6 +330,7 @@ def run_custom():
                         min_synthetic_floor=args.min_synthetic_floor),
     })
     
+    config = merge_config(parse_set_overrides(args.set), base=config)
     training = config['training']
     generation = config['generation']
     
@@ -305,12 +353,8 @@ def run_custom():
         config,
         f'custom_config_{args.dataset}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.json')
     
-    return subprocess.run([
-        PYTHON_EXE, 'orchestrator.py',
-        '--config', config_path,
-        '--rounds', str(generation['generation_rounds']),
-        '--gpu', str(args.gpu)
-    ]).returncode
+    return subprocess.run(_orchestrator_cmd(config_path, generation['generation_rounds'],
+                                            args.gpu, args.baseline_only)).returncode
 
 
 def show_status():
@@ -355,6 +399,8 @@ def show_status():
                 
                 if 'summary' in report:
                     summary = report['summary']
+                    if 'evaluation_protocol' in report:
+                        print("\n  Test accuracy (models chosen on validation)")
                     print(f"\n{'Group':<12}{'Before':>12}{'After':>12}{'Change':>12}")
                     for label, key in [('Overall', 'overall'), ('Tail', 'tail_group'),
                                        ('Head', 'head_group')]:
@@ -415,6 +461,8 @@ def main():
         print("  python run.py full --dataset cifar10  --imbalance 100")
         print("  python run.py full --dataset cifar100 --imbalance 100")
         print("  python run.py custom --dataset cifar100 --prompts 10 --images 2")
+        print("  python run.py full --dataset cifar100 --baseline-only   (LDAL baseline only)")
+        print("  python run.py test --set training.anchor_scope=none --set training.synthetic_loss=ce")
         print("  python run.py benchmark --datasets cifar10 cifar100")
         print("\n'custom' keeps every benchmark default it is not given, so it stays")
         print("comparable to 'full' unless you deliberately override something.")

@@ -116,8 +116,11 @@ def describe_availability(dataset):
     # Which splits are needed differs per dataset, so ask the loader rather than assuming:
     # ImageNet-LT evaluates on `test`, iNaturalist-2018 on `val`.
     from dataloaders import lt_image_loader
-    eval_split = lt_image_loader.DATASET_SPECS[dataset]['eval_split']
-    for split in ('train', eval_split):
+    spec = lt_image_loader.DATASET_SPECS[dataset]
+    needed = ['train', spec['eval_split']]
+    if spec.get('select_split'):
+        needed.append(spec['select_split'])  # model selection split (ImageNet-LT `val`)
+    for split in dict.fromkeys(needed):
         path = lt_image_loader.split_path(dataset, split)
         if not path.exists():
             problems.append(f"missing split file: {path.relative_to(REPO_ROOT)}")
@@ -228,6 +231,25 @@ def summarize(values):
 
 # ─── Running one seed ────────────────────────────────────────────────────────
 
+def parse_set_overrides(pairs):
+    """
+    Turn ['training.anchor_scope=none', ...] into a nested config override, the same way
+    run.py does. Kept here rather than imported because run.py executes at import time.
+    """
+    overrides = {}
+    for pair in pairs or []:
+        if '=' not in pair or '.' not in pair.split('=', 1)[0]:
+            raise ValueError(f"--set expects section.key=value, got {pair!r}")
+        dotted, raw = pair.split('=', 1)
+        section, key = dotted.split('.', 1)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = raw
+        overrides.setdefault(section, {})[key] = value
+    return overrides
+
+
 def build_config(dataset, imbalance, seed, args, results_dir):
     """Config for one seed, with the benchmark protocol left untouched unless overridden."""
     from dataloaders import get_num_classes
@@ -258,16 +280,18 @@ def build_config(dataset, imbalance, seed, args, results_dir):
 
     # ResNet-50 produces 2048-dim features against ResNet-32's 64, and these datasets have up
     # to 8142 classes, so the reservoir has to be sized rather than left at the CIFAR default.
-    feature_dim = 2048 if protocol['backbone'] in ('ResNet50', 'ResNet101') else 64
+    from models import feature_dim_for
+    backbone = args.arch or protocol['backbone']
+    feature_dim = feature_dim_for(backbone)
     capacity = memory_bank_capacity_for(protocol['num_classes'], feature_dim)
 
-    return merge_config({
+    config = merge_config({
         'seed': seed,
         'dataset': {'name': dataset, 'num_classes': num_classes,
                     'imbalance_ratio': imbalance, 'image_size': None,
                     'batch_size': args.batch or protocol['batch_size']},
         'model': {'num_classes': num_classes,
-                  'architecture': protocol['backbone']},
+                  'architecture': backbone},
         'training': {
             'initial_epochs': protocol['epochs'],
             # Linear scaling: a batch size that deviates from the benchmark needs the learning
@@ -285,6 +309,9 @@ def build_config(dataset, imbalance, seed, args, results_dir):
         # one another when they are read back.
         'paths': {'results_dir': results_dir},
     })
+    # Generic --set overrides go on last so they can change anything, ablation switches
+    # included; every seed of the sweep gets the same ones.
+    return merge_config(parse_set_overrides(getattr(args, 'set', None)), base=config)
 
 
 def log_tail(path, max_bytes=8192):
@@ -346,7 +373,7 @@ def run_seed(dataset, imbalance, seed, args, sweep_dir):
              '--config', str(config_path),
              '--rounds', rounds,
              '--seed', str(seed),
-             '--gpu', str(args.gpu)],
+             '--gpu', str(args.gpu)] + (['--baseline-only'] if args.baseline_only else []),
             cwd=str(REPO_ROOT), stdout=log, stderr=subprocess.STDOUT, env=env
         )
 
@@ -388,13 +415,33 @@ def run_seed(dataset, imbalance, seed, args, sweep_dir):
         'report': str(report_path),
         'rounds_run': report['metrics']['total_rounds'],
         'before': summary['before_synthetic'],
+        # Test accuracy with the validation-selected logit adjustment (the headline)...
         'after': summary['after_synthetic'],
+        # ...and without it, so the adjustment's share of any gain is visible.
+        'after_no_la': report.get('summary_no_la', summary)['after_synthetic'],
+        'logit_adjustment_tau': report.get('logit_adjustment_tau_selected'),
+        'mode': report.get('mode', 'full_pipeline'),
+        'arch': config['model']['architecture'],
+        'overrides': list(getattr(args, 'set', None) or []),
+        'accepted_epochs': accepted_epochs(report),
     }
 
     print(f"  done in {timedelta(seconds=int(elapsed))} — "
           f"overall {result['before']['overall']:.2f} -> {result['after']['overall']:.2f}, "
           f"tail {result['before']['tail_group']:.2f} -> {result['after']['tail_group']:.2f}")
     return result
+
+
+def accepted_epochs(report):
+    """Per round, the epoch each phase's gate accepted (-1 = start model kept, None = not run)."""
+    rows = []
+    for summary in report.get('round_summaries', []) or []:
+        row = {'round': summary.get('round')}
+        for phase in ('phase_a', 'phase_b'):
+            entry = summary.get(phase)
+            row[phase] = entry.get('accepted_epoch') if isinstance(entry, dict) else None
+        rows.append(row)
+    return rows
 
 
 # ─── Reporting ───────────────────────────────────────────────────────────────
@@ -478,6 +525,9 @@ def write_outputs(dataset, imbalance, results, stats, sweep_dir):
         'dataset_name': DATASET_CONFIGS[dataset]['name'],
         'imbalance_ratio': imbalance,
         'seeds': [r['seed'] for r in results],
+        'arch': results[0]['arch'] if results else None,
+        'mode': results[0]['mode'] if results else None,
+        'overrides': results[0]['overrides'] if results else [],
         'protocol': {
             key: DATASET_CONFIGS[dataset][key]
             for key in ('backbone', 'epochs', 'lr', 'lr_decay_epochs', 'lr_decay_factor',
@@ -512,6 +562,22 @@ def write_outputs(dataset, imbalance, results, stats, sweep_dir):
             low, high = entry['ci95_normal']
             lines.append(f"| {label} | {entry['mean']:.2f} | {entry['std']:.2f} | "
                          f"[{low:.2f}, {high:.2f}] |")
+
+    arch = results[0]['arch'] if results else '?'
+    mode = results[0]['mode'] if results else '?'
+    overrides = results[0]['overrides'] if results else []
+    lines[1:1] = ["", f"Backbone: {arch}  |  mode: {mode}"
+                  + (f"  |  overrides: {' '.join(overrides)}" if overrides else "")]
+    lines += ["", "| Seed | Overall (LA) | Overall (no LA) | Tail | Head | tau | "
+                  "Accepted epochs per round (A/B) |",
+              "|------|--------------|-----------------|------|------|-----|"
+              "---------------------------------|"]
+    for r in results:
+        epochs = ', '.join(f"r{row['round']}: {row['phase_a']}/{row['phase_b']}"
+                           for row in r['accepted_epochs']) or '-'
+        lines.append(f"| {r['seed']} | {r['after']['overall']:.2f} | "
+                     f"{r['after_no_la']['overall']:.2f} | {r['after']['tail_group']:.2f} | "
+                     f"{r['after']['head_group']:.2f} | {r['logit_adjustment_tau']} | {epochs} |")
 
     markdown_path = sweep_dir / 'table.md'
     with open(markdown_path, 'w', encoding='utf-8') as handle:
@@ -559,6 +625,15 @@ def main():
                         help='Multiply the protocol learning rate, for when --batch deviates '
                              'from the benchmark (linear scaling: half the batch, half the LR)')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID (default: 0)')
+    from models import ARCH_CHOICES
+    parser.add_argument('--arch', choices=ARCH_CHOICES, default=None,
+                        help="Backbone override (default: the benchmark's own)")
+    parser.add_argument('--baseline-only', action='store_true',
+                        help='Run steps 1-2 only (the LDAL baseline, no generation) under the '
+                             'same split/backbone/seeds, for an apples-to-apples comparison')
+    parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
+                        help='Override any config value for every seed, e.g. '
+                             '--set training.csl_refine=false (repeatable)')
     parser.add_argument('--heartbeat', type=int, default=120,
                         help='Seconds between progress lines while a seed runs (default: 120)')
     parser.add_argument('--out', type=str, default='./table_results',
@@ -567,6 +642,7 @@ def main():
                         help='Report which datasets are runnable and exit')
 
     args = parser.parse_args()
+    parse_set_overrides(args.set)  # fail on a malformed --set before any seed starts
 
     if args.check:
         print_availability()
@@ -590,7 +666,9 @@ def main():
     seeds = args.seed_list if args.seed_list else list(range(args.seeds))
 
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    sweep_dir = Path(args.out) / f"{dataset}_{imbalance_label(args.imbalance)}_{stamp}"
+    tag = f"_{args.arch}" if args.arch else ""
+    tag += "_baseline" if args.baseline_only else ""
+    sweep_dir = Path(args.out) / f"{dataset}_{imbalance_label(args.imbalance)}{tag}_{stamp}"
     sweep_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = DATASET_CONFIGS[dataset]

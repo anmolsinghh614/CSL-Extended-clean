@@ -161,6 +161,24 @@ class ResNet32(nn.Module):
         return self.fc.in_features
 
 
+class ResNet56(ResNet32):
+    """
+    CIFAR ResNet-56 (He et al.): the ResNet-32 family with nine basic blocks per stage
+    (6n+2 = 56 layers, ~0.85M parameters, 64-dim features). A deeper backbone that stays
+    within the CIFAR-ResNet family, so it is directly comparable with ResNet-32 results.
+    """
+    def __init__(self, num_classes=10, pretrained=False, image_size=32):
+        super().__init__(num_classes=num_classes, pretrained=pretrained,
+                         image_size=image_size, blocks_per_stage=9)
+
+
+class ResNet110(ResNet32):
+    """CIFAR ResNet-110 (He et al.): 18 basic blocks per stage, ~1.7M parameters, 64-dim."""
+    def __init__(self, num_classes=10, pretrained=False, image_size=32):
+        super().__init__(num_classes=num_classes, pretrained=pretrained,
+                         image_size=image_size, blocks_per_stage=18)
+
+
 class ResNet34(nn.Module):
     """ResNet-34 with a CIFAR stem — larger alternative to the benchmark ResNet-32."""
     def __init__(self, num_classes=1000, pretrained=False, image_size=32):

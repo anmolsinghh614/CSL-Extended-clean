@@ -160,12 +160,21 @@ def run_benchmark(dataset_name, imbalance_ratio=None, device='cuda',
             num_workers=num_workers, image_size=cfg['image_size']
         )
         train_loader = bundle['train_loader']
-        val_loader = bundle['test_loader']
+        # The best epoch is chosen on the validation split and the test split is only read
+        # at that epoch, so the reported number is not tuned on the test set.
+        val_loader = bundle['val_loader']
+        test_loader = bundle['test_loader']
         samples_per_class = bundle['samples_per_class']
     elif dataset_name == 'tiny_imagenet':
         train_loader, val_loader, samples_per_class = get_tiny_imagenet_loaders(
             batch_size=cfg['batch_size'], imbalance_factor=ir, num_workers=num_workers
         )
+        # Tiny-ImageNet has no separate labelled test split here, so selection and reporting
+        # share one split. Its numbers are therefore optimistic and not comparable with the
+        # CIFAR ones; reported as-is with that caveat.
+        test_loader = None
+        print("  Warning: no held-out test split for tiny_imagenet; best epoch is chosen and "
+              "reported on the same split")
     else:
         raise ValueError(f"Dataset '{dataset_name}' is not auto-downloadable.")
 
@@ -202,7 +211,8 @@ def run_benchmark(dataset_name, imbalance_ratio=None, device='cuda',
     )
 
     # ── Training loop ──
-    best_acc = 0.0
+    best_acc = 0.0          # reported accuracy (test where available) at the selected epoch
+    best_val_acc = -1.0     # selection criterion
     best_class_accs = {}
 
     for epoch in range(cfg['epochs']):
@@ -210,9 +220,12 @@ def run_benchmark(dataset_name, imbalance_ratio=None, device='cuda',
         overall_acc, class_accs = validate(model, val_loader, cfg['num_classes'], device)
         scheduler.step()
 
-        if overall_acc > best_acc:
-            best_acc = overall_acc
-            best_class_accs = class_accs.copy()
+        if overall_acc > best_val_acc:
+            best_val_acc = overall_acc
+            if test_loader is not None:
+                best_acc, best_class_accs = validate(model, test_loader, cfg['num_classes'], device)
+            else:
+                best_acc, best_class_accs = overall_acc, class_accs.copy()
 
         # Print progress every 10 epochs
         if (epoch + 1) % 10 == 0 or epoch == 0:
@@ -232,7 +245,8 @@ def run_benchmark(dataset_name, imbalance_ratio=None, device='cuda',
         'imbalance_ratio': ir,
         'backbone': cfg['backbone'],
         'epochs': cfg['epochs'],
-        'best_accuracy': round(best_acc, 2),
+        'best_accuracy': round(best_acc, 2),   # test accuracy at the val-selected epoch
+        'selection_val_accuracy': round(best_val_acc, 2),
         'head_accuracy': round(final_groups.get('head', 0), 2),
         'medium_accuracy': round(final_groups.get('medium', 0), 2),
         'tail_accuracy': round(final_groups.get('tail', 0), 2),

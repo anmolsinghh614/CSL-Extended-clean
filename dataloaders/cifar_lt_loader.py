@@ -35,12 +35,14 @@ DATASET_SPECS = {
         'num_classes': 10,
         'stats': CIFAR10_STATS,
         'image_size': 32,
+        'val_per_class': 50,
     },
     'cifar100': {
         'cls': datasets.CIFAR100,
         'num_classes': 100,
         'stats': CIFAR100_STATS,
         'image_size': 32,
+        'val_per_class': 20,
     },
 }
 
@@ -139,8 +141,58 @@ def make_imbalanced_indices(targets, num_classes, imbalance_ratio, seed=42):
     return selected, counts
 
 
+def make_validation_indices(targets, num_classes, train_indices, val_per_class, seed=42,
+                            max_train_fraction=0.1):
+    """
+    Pick a balanced validation set, preferring CIFAR training images the LT subset did not use.
+
+    Why not split validation off the long-tailed training set, as the author notebook does:
+    at imbalance 100 the CIFAR-100 tail classes keep only 5 training images, so any held-out
+    share would strip them of the very images the method is trying to make the most of, and
+    a 1-image-per-class val set would be too noisy to select on. The LT subset uses ~12k of
+    CIFAR's 50k training images, so almost every class has hundreds or thousands of unused
+    images, and val is drawn from those. Val stays balanced like the test set and disjoint
+    from it (test images come from CIFAR's separate test split and are never touched here).
+
+    The one exception is the largest class: the exponential profile keeps *all* of its images
+    (5000 for CIFAR-10, 500 for CIFAR-100), so it has nothing left over. For such a class only
+    the shortfall is taken out of its training images (CIFAR-10: 5000 -> 4950, CIFAR-100:
+    500 -> 480). This is refused if it would remove more than `max_train_fraction` of the
+    class, so a tail class can never lose training images to validation.
+
+    Returns (val_indices, removed_from_train).
+    """
+    targets = np.asarray(targets)
+    in_train = set(int(i) for i in train_indices)
+    # A separate stream from the one that chose the LT subset.
+    rng = np.random.RandomState(seed + 1)
+
+    val, removed = [], []
+    for cls_idx in range(num_classes):
+        members = np.flatnonzero(targets == cls_idx)
+        leftover = np.array([i for i in members if int(i) not in in_train], dtype=np.int64)
+        trained = np.array([i for i in members if int(i) in in_train], dtype=np.int64)
+        take_left = min(val_per_class, len(leftover))
+        shortfall = val_per_class - take_left
+        if shortfall > max_train_fraction * len(trained):
+            raise ValueError(
+                f"Class {cls_idx} has only {len(leftover)} CIFAR training images outside the "
+                f"long-tailed subset; filling val_per_class={val_per_class} would remove "
+                f"{shortfall} of its {len(trained)} training images. Lower "
+                f"dataset.val_per_class (this happens when imbalance_ratio is close to 1)."
+            )
+        if take_left:
+            val.extend(rng.choice(leftover, size=take_left, replace=False).tolist())
+        if shortfall:
+            moved = rng.choice(trained, size=shortfall, replace=False).tolist()
+            val.extend(moved)
+            removed.extend(moved)
+    return [int(i) for i in val], [int(i) for i in removed]
+
+
 def get_cifar_lt_loaders(dataset='cifar10', batch_size=128, imbalance_ratio=100,
-                         num_workers=4, data_dir='./data', image_size=None, seed=42):
+                         num_workers=4, data_dir='./data', image_size=None, seed=42,
+                         val_per_class=None):
     """
     Build long-tailed CIFAR loaders.
 
@@ -152,10 +204,13 @@ def get_cifar_lt_loaders(dataset='cifar10', batch_size=128, imbalance_ratio=100,
         data_dir: Download/cache location
         image_size: None uses the resolution the CSL baseline used for this dataset
         seed: Controls which images each class keeps, so runs are reproducible
+        val_per_class: Balanced validation images per class, drawn from the CIFAR training
+            images left out of the LT subset; None takes the dataset default (50 / 20)
 
     Returns:
-        dict with train_loader, train_eval_loader, test_loader, samples_per_class,
-        class_names, selected_indices, num_classes and image_size
+        dict with train_loader, train_eval_loader, val_loader, test_loader,
+        samples_per_class, class_names, selected_indices, val_indices, num_classes and
+        image_size
     """
     name = _normalize_name(dataset)
     spec = DATASET_SPECS[name]
@@ -178,6 +233,21 @@ def get_cifar_lt_loaders(dataset='cifar10', batch_size=128, imbalance_ratio=100,
     selected_indices, samples_per_class = make_imbalanced_indices(
         train_set.targets, num_classes, imbalance_ratio, seed=seed
     )
+    if val_per_class is None:
+        val_per_class = spec['val_per_class']
+    val_indices, removed = make_validation_indices(
+        train_set.targets, num_classes, selected_indices, int(val_per_class), seed=seed
+    )
+    if removed:
+        removed_set = set(removed)
+        selected_indices = [i for i in selected_indices if i not in removed_set]
+        targets = np.asarray(train_set.targets)
+        for i in removed:
+            samples_per_class[int(targets[i])] -= 1
+        moved = sorted({int(targets[i]) for i in removed})
+        print(f"  Validation: {len(removed)} image(s) of class(es) {moved} came out of the LT "
+              f"training set (those classes keep all their CIFAR images); now "
+              f"{[samples_per_class[c] for c in moved]} training images")
 
     loader_kwargs = {
         'batch_size': batch_size,
@@ -189,15 +259,20 @@ def get_cifar_lt_loaders(dataset='cifar10', batch_size=128, imbalance_ratio=100,
                               **loader_kwargs)
     train_eval_loader = DataLoader(Subset(train_set_eval, selected_indices), shuffle=False,
                                    **loader_kwargs)
+    # Validation images come from the training split, so they use the deterministic view.
+    val_loader = DataLoader(Subset(train_set_eval, val_indices), shuffle=False,
+                            **loader_kwargs)
     test_loader = DataLoader(test_set, shuffle=False, **loader_kwargs)
 
     return {
         'train_loader': train_loader,
         'train_eval_loader': train_eval_loader,
+        'val_loader': val_loader,
         'test_loader': test_loader,
         'samples_per_class': samples_per_class,
         'class_names': list(train_set.classes),
         'selected_indices': selected_indices,
+        'val_indices': val_indices,
         'num_classes': num_classes,
         'image_size': image_size,
     }

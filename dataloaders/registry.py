@@ -57,7 +57,8 @@ def get_lt_loaders(dataset, **kwargs):
     """
     Build the long-tailed loaders for any supported dataset.
 
-    Returns a bundle with train_loader, train_eval_loader, test_loader, class_names,
+    Returns a bundle with train_loader, train_eval_loader, val_loader (model selection),
+    test_loader (reporting only), class_names,
     samples_per_class, num_classes and image_size.
     """
     module = _module_for(dataset)
@@ -67,5 +68,6 @@ def get_lt_loaders(dataset, **kwargs):
     # The CIFAR loader's data_dir is a download destination; the large benchmarks instead need
     # a root for an image tree that was extracted by hand.
     kwargs.pop('data_dir', None)
-    kwargs.pop('seed', None)
+    # val_per_class only applies to CIFAR, whose val set is drawn from unused training images.
+    kwargs.pop('val_per_class', None)
     return lt_image_loader.get_lt_image_loaders(dataset=dataset, **kwargs)

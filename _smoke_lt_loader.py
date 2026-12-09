@@ -77,6 +77,7 @@ def check_dataset(dataset):
 
     print(f"\n--- {dataset} ---")
     real_read_split = lt_image_loader.read_split
+    real_holdout = lt_image_loader.holdout_from_train
 
     # The split each benchmark is scored on is a property of the benchmark, and mixing them up
     # silently produces numbers that look reasonable but compare to nothing.
@@ -86,23 +87,36 @@ def check_dataset(dataset):
     train_paths, train_labels = real_read_split(dataset, 'train')
     eval_paths, eval_labels = real_read_split(dataset, eval_split)
 
+    # The model-selection split, where the benchmark ships one (ImageNet-LT `val`). Without
+    # one (iNaturalist) the loader holds an image out of train, which only happens for a class
+    # with at least `min_train` images, so give every class one extra image and lower that bar
+    # for this run; otherwise the hold-out would silently be empty.
+    select_split = lt_image_loader.DATASET_SPECS[dataset]['select_split']
+    train_per_class = PER_CLASS if select_split else PER_CLASS + 1
     subset = {
-        'train': take_per_class(train_paths, train_labels, PER_CLASS),
+        'train': take_per_class(train_paths, train_labels, train_per_class),
         eval_split: take_per_class(eval_paths, eval_labels, PER_CLASS),
     }
-    total = len(subset['train'][0]) + len(subset[eval_split][0])
+    if select_split:
+        assert select_split != eval_split, "selection split must differ from the reported one"
+        subset[select_split] = take_per_class(*real_read_split(dataset, select_split), PER_CLASS)
+    tree_paths = [p for split_paths, _ in subset.values() for p in split_paths]
+    total = len(tree_paths)
 
     root = tempfile.mkdtemp(prefix=f'lt_smoke_{dataset}_')
     try:
-        build_fake_tree(root, subset['train'][0] + subset[eval_split][0])
+        build_fake_tree(root, tree_paths)
         print(f"✓ fake tree with {total} images")
 
         lt_image_loader.read_split = lambda _dataset, split: subset[split]
-        bundle = lt_image_loader.get_lt_image_loaders(
+        lt_image_loader.holdout_from_train = lambda p, l, **kw: real_holdout(
+            p, l, min_train=PER_CLASS + 1, **kw)
+        bundle =lt_image_loader.get_lt_image_loaders(
             dataset, batch_size=16, num_workers=0, data_root=root
         )
 
-        expected_keys = {'train_loader', 'train_eval_loader', 'test_loader', 'class_names',
+        expected_keys = {'train_loader', 'train_eval_loader', 'val_loader', 'test_loader',
+                         'class_names',
                          'samples_per_class', 'num_classes', 'image_size'}
         missing = expected_keys - set(bundle)
         assert not missing, f"bundle is missing {missing}"
@@ -110,7 +124,18 @@ def check_dataset(dataset):
         assert bundle['num_classes'] == num_classes, bundle['num_classes']
         assert bundle['image_size'] == 224, bundle['image_size']
         assert len(bundle['samples_per_class']) == num_classes
-        assert sum(bundle['samples_per_class']) == len(subset['train'][0])
+        n_val = len(bundle['val_loader'].dataset)
+        if select_split:
+            assert n_val == len(subset[select_split][0])
+            # Selection paths must be disjoint from the reported split
+            assert not set(subset[select_split][0]) & set(subset[eval_split][0])
+            assert sum(bundle['samples_per_class']) == len(subset['train'][0])
+        else:
+            # Held out of train: whatever went to val was removed from train
+            assert sum(bundle['samples_per_class']) + n_val == len(subset['train'][0])
+            assert n_val == num_classes, f"expected one held-out image per class, got {n_val}"
+        assert n_val > 0, "the selection split must not be empty"
+        print(f"✓ val (selection) split: {n_val} images")
         assert min(bundle['samples_per_class']) == PER_CLASS, "every class should be covered"
         print(f"✓ bundle: {num_classes} classes at 224px, "
               f"{sum(bundle['samples_per_class'])} train samples")
@@ -133,6 +158,7 @@ def check_dataset(dataset):
         return eval_images
     finally:
         lt_image_loader.read_split = real_read_split
+        lt_image_loader.holdout_from_train = real_holdout
         shutil.rmtree(root, ignore_errors=True)
 
 

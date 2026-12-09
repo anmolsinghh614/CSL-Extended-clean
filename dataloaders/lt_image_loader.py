@@ -13,9 +13,10 @@ orchestrator consumes either without branching.
 """
 
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
@@ -30,6 +31,12 @@ INATURALIST_STATS = ((0.466, 0.471, 0.380), (0.195, 0.194, 0.192))
 #     20-per-class sample drawn from the training directory, for model selection.
 #   iNaturalist-2018 — `val` is the official 3-per-class validation set (24,426 total) that the
 #     published accuracies use. Its `test` file is unlabelled and cannot be evaluated at all.
+#
+# `select_split` is what model selection runs on, and must never be the reported split:
+#   ImageNet-LT — the official `val` file (disjoint from both train and test).
+#   iNaturalist-2018 — None: the published eval split is already called `val`, so there is
+#     no separate labelled selection set. One is carved out of the training split instead;
+#     see `holdout_from_train`.
 DATASET_SPECS = {
     'imagenet_lt': {
         'display': 'ImageNet-LT',
@@ -40,6 +47,7 @@ DATASET_SPECS = {
         'split_prefix': 'ImageNet_LT',
         'env_var': 'IMAGENET_LT_ROOT',
         'eval_split': 'test',
+        'select_split': 'val',
     },
     'inaturalist': {
         'display': 'iNaturalist-2018',
@@ -50,6 +58,7 @@ DATASET_SPECS = {
         'split_prefix': 'iNaturalist18',
         'env_var': 'INATURALIST_ROOT',
         'eval_split': 'val',
+        'select_split': None,
     },
 }
 
@@ -326,16 +335,50 @@ def build_class_names(dataset, paths, labels, num_classes):
     return [f"class_{i}" for i in range(num_classes)]
 
 
+# ─── Validation hold-out ─────────────────────────────────────────────────────
+
+def holdout_from_train(paths, labels, per_class=1, min_train=10, seed=42):
+    """
+    Split a held-out selection set off the training split.
+
+    Used for iNaturalist-2018, whose only labelled evaluation split (`val`) is the one the
+    published accuracies are reported on, so it cannot also be used to pick checkpoints. One
+    image per class is held out, and only from classes with at least `min_train` training
+    images, so the few-shot classes (as few as 2 images) keep every image they have. The
+    selection set therefore under-represents the extreme tail; it is meant for choosing
+    epochs and rounds, not for reporting.
+
+    Returns (train_paths, train_labels, val_paths, val_labels).
+    """
+    by_class = defaultdict(list)
+    for index, label in enumerate(labels):
+        by_class[label].append(index)
+
+    rng = np.random.RandomState(seed)
+    held = set()
+    for label in sorted(by_class):
+        indices = by_class[label]
+        if len(indices) >= min_train:
+            held.update(int(i) for i in rng.choice(indices, size=per_class, replace=False))
+
+    train_paths = [p for i, p in enumerate(paths) if i not in held]
+    train_labels = [l for i, l in enumerate(labels) if i not in held]
+    val_paths = [paths[i] for i in sorted(held)]
+    val_labels = [labels[i] for i in sorted(held)]
+    return train_paths, train_labels, val_paths, val_labels
+
+
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
 def get_lt_image_loaders(dataset, batch_size=256, num_workers=8, data_root=None,
                          image_size=None, imbalance_ratio=None, eval_split=None,
-                         **_ignored):
+                         seed=42, **_ignored):
     """
     Build long-tailed loaders for ImageNet-LT or iNaturalist-2018.
 
-    Returns the same bundle as `get_cifar_lt_loaders`: train, train_eval and test loaders,
-    class names, per-class sample counts, class count and the resolution used.
+    Returns the same bundle as `get_cifar_lt_loaders`: train, train_eval, val and test
+    loaders, class names, per-class sample counts, class count and the resolution used.
+    `val_loader` is for model selection only; `test_loader` is the reported split.
 
     `eval_split` defaults to whichever split each benchmark's published accuracies are measured
     on, which is not the same file name for both — see DATASET_SPECS above.
@@ -364,6 +407,19 @@ def get_lt_image_loaders(dataset, batch_size=256, num_workers=8, data_root=None,
 
     train_paths, train_labels = read_split(name, 'train')
     eval_paths, eval_labels = read_split(name, eval_split)
+    if spec['select_split'] is not None and spec['select_split'] != eval_split:
+        val_paths, val_labels = read_split(name, spec['select_split'])
+        val_source = spec['select_split']
+    else:
+        train_paths, train_labels, val_paths, val_labels = holdout_from_train(
+            train_paths, train_labels, seed=seed)
+        val_source = 'held out of train (1 per class with >=10 images)'
+    if not val_paths:
+        raise ValueError(
+            f"{spec['display']}: the validation (model-selection) split is empty, so no "
+            f"checkpoint could be chosen without looking at the test split. Check that the "
+            f"training split file lists classes with enough images to hold one out."
+        )
 
     out_of_range = [l for l in (min(train_labels), max(train_labels))
                     if l < 0 or l >= num_classes]
@@ -372,6 +428,7 @@ def get_lt_image_loaders(dataset, batch_size=256, num_workers=8, data_root=None,
 
     check_data_root(name, root, train_paths)
     check_data_root(name, root, eval_paths)
+    check_data_root(name, root, val_paths)
 
     transform_train, transform_eval = build_transforms(name, image_size)
 
@@ -379,6 +436,7 @@ def get_lt_image_loaders(dataset, batch_size=256, num_workers=8, data_root=None,
     # Same images, deterministic transform. Feature extraction and exemplar selection read
     # from this, where augmentation noise would corrupt the comparison.
     train_eval_set = LTImageDataset(root, train_paths, train_labels, transform_eval)
+    val_set = LTImageDataset(root, val_paths, val_labels, transform_eval)
     test_set = LTImageDataset(root, eval_paths, eval_labels, transform_eval)
 
     counts = Counter(train_labels)
@@ -394,15 +452,18 @@ def get_lt_image_loaders(dataset, batch_size=256, num_workers=8, data_root=None,
                               drop_last=True, **loader_kwargs)
     train_eval_loader = DataLoader(train_eval_set, batch_size=batch_size, shuffle=False,
                                    **loader_kwargs)
+    val_loader = DataLoader(val_set, batch_size=batch_size, shuffle=False, **loader_kwargs)
     test_loader = DataLoader(test_set, batch_size=batch_size, shuffle=False, **loader_kwargs)
 
     print(f"  {spec['display']}: {len(train_paths)} train / {len(eval_paths)} {eval_split} "
           f"images over {num_classes} classes")
+    print(f"  Selection (val): {len(val_paths)} images, {val_source}")
     print(f"  Imbalance ratio: {max(samples_per_class)} to {min(samples_per_class)} per class")
 
     return {
         'train_loader': train_loader,
         'train_eval_loader': train_eval_loader,
+        'val_loader': val_loader,
         'test_loader': test_loader,
         'class_names': build_class_names(name, train_paths, train_labels, num_classes),
         'samples_per_class': samples_per_class,

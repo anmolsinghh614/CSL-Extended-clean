@@ -56,7 +56,12 @@ def get_default_config():
             # None takes the benchmark resolution for the chosen dataset: the native 32 for
             # both CIFAR variants, 224 for the two large ones.
             'image_size': None,
-            'subset_seed': 42            # Fixes which images each class keeps
+            'subset_seed': 42,           # Fixes which images each class keeps
+            # CIFAR only: images per class in the balanced validation set, drawn from the
+            # CIFAR training images the long-tailed subset left out. None takes the default
+            # (50 for CIFAR-10, 20 for CIFAR-100). Model selection uses this set; the test set
+            # is only ever reported.
+            'val_per_class': None
         },
 
         # Model configuration
@@ -81,7 +86,10 @@ def get_default_config():
         'training': {
             'loss_type': 'ldal',          # 'ldal' (paper1 SOTA) or 'csl' (legacy baseline)
             'ldal_tau': 5.0,              # LDAL dynamic importance cap tau (Eq. 4)
-            'ldal_alpha': 2.0,            # LDAL inter-epoch regularizer strength alpha (author default: 2.0)
+            # Fix 1: the LDAL paper (arXiv 2607.25830, Sec. II-D, Table VIII) uses alpha = 1.0 in
+            # all experiments; 2.0 scores 78.50 vs 80.19 (CIFAR-10-LT) and 46.48 vs 49.79
+            # (CIFAR-100-LT). The author code's default of 2.0 is not what the paper reports.
+            'ldal_alpha': 1.0,            # LDAL inter-epoch regularizer strength alpha
             'ldal_epsilon': 1.0,          # LDAL denominator stability epsilon (Eq. 1)
             'ldal_target_scope': 'all',   # 'all' (author setup: all classes) or 'tail' (tail classes only)
             'grad_clip': 1.0,             # Gradient clipping max norm (author setup: 1.0)
@@ -111,7 +119,50 @@ def get_default_config():
             # tail. Keep the best-tail epoch and stop once it stops improving, so the stage
             # returns the model it found rather than the last one it happened to produce.
             'restore_best_synthetic': True,
-            'synthetic_patience': 8
+            'synthetic_patience': 8,
+            # Fix 5: loss for the synthetic (classifier re-training) stage.
+            #   'ce'               plain cross-entropy (the old behaviour). The augmented set is
+            #                      still very imbalanced (CIFAR-10 IR100: ~5000 head vs ~350
+            #                      tail), so CE drags the classifier back toward the head and
+            #                      undoes LDAL's rebalancing.
+            #   'balanced_softmax' CE on logits + log(class count in the augmented set)
+            #                      (Ren et al., 2020). Default.
+            #   'ldal'             a fresh LDALLossFunc for the augmented set.
+            'synthetic_loss': 'balanced_softmax',
+            # 'random' or 'class_balanced' (WeightedRandomSampler, weight 1/class count, same
+            # epoch length). Kept 'random' by default: balanced softmax already corrects for
+            # the class prior, and resampling on top of it corrects twice, over-favouring tail.
+            'synthetic_sampler': 'random',
+            # Fix 6: anchor-set regulariser ("store M1's correct predictions"). M1 = the model
+            # entering the synthetic stage. For every real training sample M1 gets right, the
+            # retrained classifier is pulled toward M1's output with a distillation KL and a
+            # margin hinge, so correct head predictions stay put (y_i - y'_i = 0) and correct
+            # tail predictions are not undone.
+            #   anchor_scope: 'none' | 'head' | 'head_and_correct_tail' (head, medium and tail)
+            'anchor_scope': 'head_and_correct_tail',
+            'anchor_lambda': 1.0,          # weight of T^2 * KL(softmax(z_M1/T) || softmax(z/T))
+            'anchor_temperature': 2.0,
+            'anchor_margin_lambda': 1.0,   # weight of relu(m - (z[y] - max_{k!=y} z[k]))
+            'anchor_margin': 0.0,          # m; at 0 the hinge only fires when a prediction flips
+            # Acceptance gate: an epoch is kept only if val overall improves, val tail and val
+            # head accuracy do not fall below M1's, and at most this fraction of M1-correct head
+            # val samples flip (the y_i - y'_i = 0 metric; flip counts are logged per epoch).
+            # 0.01 is too strict on CIFAR: CIFAR-10 has only ~114 M1-correct head val samples,
+            # so 1% allows ~1 flip. The head-accuracy check is what protects the head overall.
+            'max_head_flip_rate': 0.03,
+            # Base-model handoff: the model entering round 1 (and the one --baseline-only
+            # reports) is the val-best epoch of step 2. False keeps the last epoch.
+            'restore_best_base': True,
+            # Phase B of each round ("CSL refinement", the professor's order): after the
+            # generation fit (phase A) is accepted as M1, fine-tune the classifier from M1 with
+            # a fresh LDAL loss targeting tail + medium classes plus the anchor terms on M1's
+            # correct predictions, gated against M1 the same way. False skips phase B.
+            'csl_refine': True,
+            'csl_refine_epochs': 10,
+            'csl_refine_lr_scale': 0.01,
+            # Fix 7: after the last round, logit-adjustment tau is chosen on VAL from this grid
+            # (only when logit_adjustment_tau above is 0; an explicit tau > 0 overrides).
+            'logit_adjustment_grid': [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         },
 
         # Synthetic generation configuration
@@ -138,9 +189,15 @@ def get_default_config():
             # host memory, which halves VRAM use and costs several times the runtime; set it
             # explicitly only if the automatic choice turns out wrong.
             'sd_low_vram': None,
-            # Diffusion renders that land far from the real class distribution are discarded
-            # rather than trained on. Same scale as the DDPM confidence.
-            'min_image_feature_confidence': 0.55
+            # Fix 4: diffusion renders that land far from the real class distribution are
+            # discarded. A render is kept if its cosine to the class prototype is at least the
+            # q-th quantile of the cosines of that class's REAL training features. (The old
+            # absolute threshold 'min_image_feature_confidence' on (cos+1)/2 kept almost
+            # everything: features are post-ReLU, so cos >= 0 and (cos+1)/2 >= 0.5 always.)
+            'min_image_feature_quantile': 0.05,
+            # Floor: if the quantile keeps fewer than this fraction of a class's generated
+            # images, keep the top-ranked ones by cosine up to this fraction instead.
+            'min_image_keep_fraction': 0.25
         },
 
         # DDPM configuration
@@ -158,7 +215,12 @@ def get_default_config():
             # Generate extra samples and keep only the ones closest to the class prototype,
             # so off-manifold samples are not trained on.
             'oversample_factor': 1.5,
-            'min_confidence': 0.55,
+            # Fix 4: class-relative filter, as for generation.min_image_feature_quantile.
+            'min_confidence_quantile': 0.05,
+            # Floor: keep at least this fraction of the class's synthetic budget (top-ranked
+            # by cosine) when the quantile alone keeps fewer. Without it the tightest classes,
+            # often the tail, kept as few as 4/300 samples.
+            'min_keep_fraction': 0.25,
             'sampling_batch_size': 256,
             # Augmentation aims to bring each tail class up to a typical class count, not
             # past it: this percentile of the real class counts is the target size.
@@ -217,6 +279,7 @@ def get_test_config():
         'training': {
             'initial_epochs': 3,
             'synthetic_epochs': 3,
+            'csl_refine_epochs': 3,
             'scheduler_milestones': [2],
         },
         'generation': {
@@ -236,7 +299,6 @@ def get_test_config():
             'max_epochs': 15,
             'features_per_class': 200,
             'sampling_steps': 50,
-            'min_confidence': 0.4,
         },
         'paths': {
             'checkpoint_dir': './test_checkpoints',

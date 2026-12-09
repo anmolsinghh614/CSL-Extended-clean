@@ -92,6 +92,14 @@ def patched_step1(self):
     self.train_loader = DataLoader(train, batch_size=batch_size, shuffle=True, num_workers=0)
     self.train_eval_loader = DataLoader(train, batch_size=batch_size, shuffle=False, num_workers=0)
     self.test_loader = DataLoader(test, batch_size=batch_size, shuffle=False, num_workers=0)
+    # A separately drawn balanced validation set, so selection never reads the test set.
+    val_generator = torch.Generator().manual_seed(1)
+    val_images = torch.cat([make_class_images(c, TEST_PER_CLASS, val_generator)
+                            for c in range(NUM_CLASSES)])
+    val_labels = torch.cat([torch.full((TEST_PER_CLASS,), c, dtype=torch.long)
+                            for c in range(NUM_CLASSES)])
+    self.val_loader = DataLoader(TensorDataset(val_images, val_labels), batch_size=batch_size,
+                                 shuffle=False, num_workers=0)
 
     self.samples_per_class = counts
     tail_percentile = self.config['memory_bank']['tail_threshold_percentile']
@@ -125,7 +133,11 @@ def main():
                        'tail_improvement_threshold': 0.5, 'num_exemplars_per_tail_class': 3},
         'ddpm': {'enabled': True, 'num_timesteps': 200, 'hidden_dim': 256, 'num_layers': 3,
                  'training_steps': 900, 'max_epochs': 30, 'features_per_class': 250,
-                 'sampling_steps': 50, 'min_confidence': 0.4},
+                 'sampling_steps': 50,
+                 # This harness checks the mechanics of step 6, so the class-relative filter is
+                 # off: on these toy features the briefly trained DDPM never gets as close to
+                 # the prototype as the real samples (q0.10 cosine ~0.97) and nothing survives.
+                 'min_confidence_quantile': 0.0},
         'paths': {k: f'./_smoke_out/{k}' for k in
                   ['checkpoint_dir', 'memory_dir', 'prompts_dir', 'images_dir',
                    'features_dir', 'logs_dir', 'results_dir']}
@@ -150,6 +162,10 @@ def main():
         weights['fc_before'] = classifier.weight.detach().clone()
         weights['stem_before'] = stem.weight.detach().clone()
         result = original_step6(features, epochs)
+        # -1 when neither phase A nor phase B accepted an epoch (the start model is kept).
+        phase_b = result.get('phase_b') or {}
+        accepted = [result.get('selected_epoch', -1), phase_b.get('accepted_epoch', -1)]
+        weights['selected_epoch'] = max(accepted)
         weights['fc_after'] = classifier.weight.detach().clone()
         weights['stem_after'] = stem.weight.detach().clone()
         return result
@@ -159,7 +175,13 @@ def main():
 
     fc_delta = (weights['fc_after'] - weights['fc_before']).abs().max().item()
     stem_delta = (weights['stem_after'] - weights['stem_before']).abs().max().item()
-    assert fc_delta > 1e-6, "classifier weights did not change during synthetic training"
+    # Selection is on validation and falls back to the pre-synthesis model when no epoch beats
+    # it, so the returned classifier only differs when an epoch was actually selected.
+    if weights['selected_epoch'] == -1:
+        assert fc_delta == 0.0, "baseline was kept but the classifier differs from it"
+        print("\nNo synthetic epoch beat the baseline on validation; baseline restored exactly")
+    else:
+        assert fc_delta > 1e-6, "classifier weights did not change during synthetic training"
     assert stem_delta == 0.0, f"frozen backbone changed by {stem_delta}"
     print(f"\nClassifier weight delta: {fc_delta:.5f}; frozen backbone delta: {stem_delta:.1e}")
 
@@ -171,6 +193,9 @@ def main():
     # The synthetic stage can stop early, so the count is a range rather than a fixed number.
     initial_epochs = config['training']['initial_epochs']
     max_evals = initial_epochs + config['training']['synthetic_epochs']
+    if config['training'].get('csl_refine', True):
+        # Phase B (CSL refinement) evaluates once per epoch as well.
+        max_evals += config['training'].get('csl_refine_epochs', 10)
     num_evals = len(metrics['epoch_accuracies'])
     assert initial_epochs < num_evals <= max_evals, \
         f"expected between {initial_epochs + 1} and {max_evals} evaluations, got {num_evals}"
@@ -178,7 +203,9 @@ def main():
     assert len(metrics['head_group_accuracies']) == num_evals
     assert len(metrics['epoch_losses']) == num_evals
     assert len(metrics['round_summaries']) == 1
-    assert len(metrics['stage_boundaries']) == 2
+    # Base training, then one boundary per synthetic phase that ran (A, and B if enabled).
+    expected_boundaries = 2 + (1 if config['training'].get('csl_refine', True) else 0)
+    assert len(metrics['stage_boundaries']) == expected_boundaries
 
     summary = metrics['round_summaries'][0]
     assert summary['synthetic_samples'] > 0, "no synthetic features were produced"

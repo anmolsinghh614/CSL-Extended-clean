@@ -42,8 +42,11 @@ class Bottleneck(nn.Module):
 
 # Define the full ResNeXt50 model
 class ResNeXt50(nn.Module):
-    def __init__(self, num_classes=1000):
+    def __init__(self, num_classes=1000, pretrained=False, image_size=224):
         super(ResNeXt50, self).__init__()
+        if pretrained:
+            raise ValueError("No pretrained weights are bundled for ResNeXt50; use pretrained=False")
+        self.image_size = image_size
         self.in_channels = 64
         self.cardinality = 32
         self.base_width = 4
@@ -53,6 +56,12 @@ class ResNeXt50(nn.Module):
         self.bn1 = nn.BatchNorm2d(self.in_channels)
         self.relu = nn.ReLU(inplace=True)
         self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        if image_size <= 64:
+            # Small inputs (CIFAR 32x32): a 7x7 stride-2 conv plus maxpool would shrink the
+            # image to 8x8 before the first block. Use the standard CIFAR stem instead,
+            # as models/resnet.py does for the torchvision ResNets.
+            self.conv1 = nn.Conv2d(3, self.in_channels, kernel_size=3, stride=1, padding=1, bias=False)
+            self.maxpool = nn.Identity()
 
         # Create ResNeXt layers
         self.layer1 = self._make_layer(Bottleneck, 64, 3)
@@ -106,8 +115,11 @@ class ResNeXt50(nn.Module):
 
 # Define the ResNeXt101 class similar to ResNeXt50
 class ResNeXt101(nn.Module):
-    def __init__(self, num_classes=1000):
+    def __init__(self, num_classes=1000, pretrained=False, image_size=224):
         super(ResNeXt101, self).__init__()
+        if pretrained:
+            raise ValueError("No pretrained weights are bundled for ResNeXt101; use pretrained=False")
+        self.image_size = image_size
         self.in_channels = 64
         self.cardinality = 32
         self.base_width = 8
@@ -117,6 +129,12 @@ class ResNeXt101(nn.Module):
         self.bn1 = nn.BatchNorm2d(self.in_channels)
         self.relu = nn.ReLU(inplace=True)
         self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        if image_size <= 64:
+            # Small inputs (CIFAR 32x32): a 7x7 stride-2 conv plus maxpool would shrink the
+            # image to 8x8 before the first block. Use the standard CIFAR stem instead,
+            # as models/resnet.py does for the torchvision ResNets.
+            self.conv1 = nn.Conv2d(3, self.in_channels, kernel_size=3, stride=1, padding=1, bias=False)
+            self.maxpool = nn.Identity()
 
         # Create ResNeXt layers
         self.layer1 = self._make_layer(Bottleneck, 64, 3)
